@@ -1,5 +1,7 @@
 //! Changing tables, unique columns, defaults and automatic numbers.
 
+mod common;
+
 use std::io;
 
 use gzsql::disk::Disk;
@@ -7,28 +9,7 @@ use gzsql::engine::{Database, Output};
 use gzsql::error::Error;
 use gzsql::value::Value;
 
-#[derive(Default)]
-struct MemoryDisk(Vec<u8>);
-
-impl Disk for MemoryDisk {
-    fn len(&self) -> io::Result<u64> {
-        Ok(self.0.len() as u64)
-    }
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let at = offset as usize;
-        buf.copy_from_slice(&self.0[at..at + buf.len()]);
-        Ok(())
-    }
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-        let at = offset as usize;
-        self.0.resize(self.0.len().max(at + data.len()), 0);
-        self.0[at..at + data.len()].copy_from_slice(data);
-        Ok(())
-    }
-    fn sync(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
+use common::MemoryDisk;
 
 fn database(statements: &[&str]) -> Database {
     let mut db = Database::with_disk(Box::new(MemoryDisk::default()), 1000).unwrap();
@@ -377,6 +358,24 @@ fn opens_files_of_version_0_6() {
         ],
     );
     assert_eq!(query(&mut db, "SELECT no FROM users"), ["1", "2", "3"]);
+}
+
+/// Version 0.7 knew no NOW() and no DECIMAL(10, 2).
+#[test]
+fn opens_files_of_version_0_7() {
+    let bytes = include_bytes!("files/version-0.7.gzsql");
+    let mut db = Database::with_disk(Box::new(MemoryDisk(bytes.to_vec())), 100).unwrap();
+    db.check().unwrap();
+    run(
+        &mut db,
+        &[
+            "INSERT INTO t (s) VALUES ('b')",
+            "ALTER TABLE t ADD d DATE DEFAULT NOW()",
+        ],
+    );
+    let rows = query(&mut db, "SELECT id, s, f FROM t WHERE d = CURRENT_DATE");
+    assert_eq!(rows, ["1 a 1.5", "2 x 1.5", "3 b 1.5"]);
+    not_unique(&mut db, "INSERT INTO t (s) VALUES ('x')");
 }
 
 /// Random changes of a table with unique columns, compared with a list.

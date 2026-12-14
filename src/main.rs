@@ -4,12 +4,12 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::ExitCode;
 
-use gzsql::ast::{Column, IndexKind};
+use gzsql::ast::{Column, Default, IndexKind};
 use gzsql::engine::{Database, Index, Output};
 use gzsql::error::Result;
 use gzsql::lexer::split_statements;
 use gzsql::server;
-use gzsql::value::Value;
+use gzsql::value::{DataType, Value};
 
 const HELP: &str = "\
 End every SQL statement with ';'. It may span several lines.
@@ -32,6 +32,14 @@ End every SQL statement with ';'. It may span several lines.
   DROP INDEX users_name;
   DROP TABLE IF EXISTS users;
 
+  CREATE TABLE bills (id SERIAL PRIMARY KEY, total DECIMAL(10, 2),
+    made TIMESTAMP DEFAULT NOW(), due DATE, data JSON);
+  SELECT ROUND(total * 1.18, 2), UPPER(data ->> 'city') FROM bills
+    WHERE due < CURRENT_DATE AND EXTRACT(YEAR FROM made) = 2026;
+
+  Types: INT, FLOAT, DECIMAL(digits, after point), TEXT, BOOL, DATE, TIMESTAMP,
+  BLOB, JSON, SERIAL. The README lists the functions.
+
   EXPLAIN SELECT ...;   show how a query would run
 
   BEGIN;     start a transaction: nothing is saved until COMMIT
@@ -51,6 +59,20 @@ usage: gzsql [database file]                open it here (default: gzsql.db)
                                             computer connect (default: 5433)";
 
 fn main() -> ExitCode {
+    let builder = std::thread::Builder::new().stack_size(server::STACK_SIZE);
+    let result = builder.spawn(start).map(|thread| thread.join());
+    match result {
+        Ok(Ok(code)) => code,
+        // A panic has been reported already.
+        Ok(Err(_)) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn start() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let port = |text: &str| text.parse::<u16>().ok();
@@ -210,6 +232,9 @@ fn describe_column(column: &Column, is_primary: bool) -> String {
         text.push_str(" SERIAL");
     } else {
         text.push_str(&format!(" {}", column.data_type));
+        if let Some(size) = column.size {
+            text.push_str(&format!("({}, {})", size.precision, size.scale));
+        }
     }
     if is_primary {
         text.push_str(" PRIMARY KEY");
@@ -217,9 +242,17 @@ fn describe_column(column: &Column, is_primary: bool) -> String {
         text.push_str(" NOT NULL");
     }
     match &column.default {
-        Value::Null => {}
-        Value::Text(s) => text.push_str(&format!(" DEFAULT '{}'", s.replace('\'', "''"))),
-        other => text.push_str(&format!(" DEFAULT {other}")),
+        Default::Now => text.push_str(" DEFAULT NOW()"),
+        Default::Value(Value::Null) => {}
+        Default::Value(value) => {
+            let number = |t: DataType| t.is_number() || t == DataType::Bool;
+            let shown = if value.data_type().is_some_and(number) {
+                value.to_string()
+            } else {
+                format!("'{}'", value.to_string().replace('\'', "''"))
+            };
+            text.push_str(&format!(" DEFAULT {shown}"));
+        }
     }
     text
 }

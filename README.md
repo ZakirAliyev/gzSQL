@@ -30,9 +30,9 @@ psql -h 127.0.0.1 -p 5433
 
 ## What works
 
-- `CREATE TABLE [IF NOT EXISTS] t (col TYPE [rules], ...)` with INT, FLOAT, TEXT,
-  BOOL and SERIAL. The rules are `NOT NULL`, `PRIMARY KEY`, `UNIQUE` and
-  `DEFAULT value`.
+- `CREATE TABLE [IF NOT EXISTS] t (col TYPE [rules], ...)`, see the types below.
+  The rules are `NOT NULL`, `PRIMARY KEY`, `UNIQUE` and `DEFAULT value`, which
+  may be `NOW()` or `CURRENT_DATE`.
 - `ALTER TABLE t ADD col TYPE [rules]`, `DROP col`, `RENAME col TO new`,
   `RENAME TO new`
 - `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON t (col)`
@@ -62,14 +62,49 @@ psql -h 127.0.0.1 -p 5433
   any text, `_` is one character, and `\` makes the next character an ordinary
   one. Capital letters matter.
 - `CASE [expr] WHEN ... THEN ... [ELSE ...] END`
-- `+ - * /`. INT / INT drops the fraction; overflow and division by zero are
-  errors.
+- `+ - * / %`. INT / INT drops the fraction; overflow and division by zero are
+  errors. `||` joins texts.
+- `CAST(expr AS TYPE)`, also written `expr::TYPE`
 
 `SERIAL` is an INT that gets the next number when no value is given. It goes on
 after the largest number so far, including those given by hand. UNIQUE allows
 many NULLs, and is checked at the end of an `UPDATE`, so `SET id = id + 1` works.
 
 Without `ORDER BY`, the order of joined rows is not promised.
+
+### Types
+
+| Type | Holds |
+| --- | --- |
+| `INT` | whole numbers of 64 bits |
+| `DECIMAL`, `DECIMAL(10, 2)` | exact numbers of up to 38 digits, for money. The second form rounds to 2 digits after the point and refuses more than 10 in all |
+| `FLOAT` | fast but inexact numbers of 64 bits |
+| `TEXT`, `BOOL` | text in UTF-8; `true` and `false` |
+| `DATE` | `'2026-12-14'`, years 1 to 9999 |
+| `TIMESTAMP` | `'2026-12-14 10:30:15.5'`, to the microsecond, always in UTC. A time with an offset such as `+04:00` is turned into UTC |
+| `BLOB` | bytes, written `'\x00ff'` |
+| `JSON` | a document, kept in one form: keys in order, no spaces |
+| `SERIAL` | an INT that counts up |
+
+`1.5` is a DECIMAL and `1.5e0` a FLOAT. A calculation with both gives a FLOAT.
+What has more than 38 digits is rounded after the point. A division that does not
+end gets at least 16 digits. Casts round half away from zero: 2.5 becomes 3.
+
+### Functions
+
+- **Text:** `LENGTH`, `UPPER`, `LOWER`, `TRIM`, `LTRIM`, `RTRIM`,
+  `SUBSTR(text, start [, length])`, `LEFT`, `RIGHT`, `REPLACE(text, old, new)`,
+  `STRPOS(text, part)`, `LPAD`, `RPAD`, `CONCAT`. `UPPER` and `LOWER` follow no
+  language's own rules, so `i` becomes `I` and not `İ`.
+- **Numbers:** `ABS`, `ROUND(n [, digits])`, `FLOOR`, `CEIL`, `SQRT`, `POWER`
+- **Any type:** `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`
+- **Dates:** `NOW()`, `CURRENT_DATE`, `CURRENT_TIMESTAMP`,
+  `EXTRACT(YEAR FROM d)`, `DATE_TRUNC('month', d)`, `DATE_ADD('day', 7, d)`, and
+  `DATE_DIFF('day', from, to)`, which counts whole units. The units are second,
+  minute, hour, day, week, month, quarter and year; `EXTRACT` also knows dow,
+  isodow, doy and epoch. `date + 7` and `date - date` count in days.
+- **JSON:** `data -> 'name'` and `data -> 0` give a part as JSON, `->>` as TEXT.
+  `JSON_TYPEOF`, `JSON_ARRAY_LENGTH`
 
 ## How it works
 
@@ -116,6 +151,8 @@ A query goes from `engine` through `plan` (chooses how to run it) and `exec`
   Unlike in PostgreSQL, an error does not end an open transaction: only the
   failed statement is undone.
 - INT is sent as `bigint`, which some libraries return as text (`pg` in Node).
+- All types are sent under the numbers of their PostgreSQL relatives, so
+  libraries turn them into their own dates, decimals and documents.
 - There are no system tables (`pg_catalog`), so `\d` in `psql`, graphical
   clients and ORMs that need them (such as SQLAlchemy) do not work.
 
@@ -136,10 +173,12 @@ A query goes from `engine` through `plan` (chooses how to run it) and `exec`
   `DROP INDEX`.
 - The file never gets smaller. Space of deleted rows is used again by new ones.
 - One program at a time can open a file. Use the server to share a database.
-- Files made by version 0.1 cannot be opened. After version 0.7 has changed a
-  file, older versions cannot open it.
-- `case` and `distinct` became reserved in 0.7: write a column with such a name
-  in double quotes.
+- Files made by version 0.1 cannot be opened. After a version has changed
+  a file, older versions cannot open it.
+- `case` and `distinct` became reserved in 0.7, `current_date` and
+  `current_timestamp` in 0.8: write a column with such a name in double quotes.
+- There are no time zones, and an index cannot be made on a part of a JSON
+  document or on the result of a function.
 
 ## License
 

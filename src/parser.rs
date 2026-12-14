@@ -2,19 +2,39 @@
 //! precedence comes from which function calls which (OR -> AND -> NOT -> compare -> + - -> * /).
 
 use crate::ast::{
-    AggregateFunction, ColumnDef, ColumnName, CompareOp, Expr, IndexKind, Join, MathOp, OrderBy,
-    Select, SelectItem, SelectList, Statement, TableChange, TableName,
+    AggregateFunction, ColumnDef, ColumnName, CompareOp, DefaultDef, Expr, IndexKind, Join, MathOp,
+    OrderBy, Select, SelectItem, SelectList, Statement, Suffix, TableChange, TableName,
 };
+use crate::datetime::{self, Part};
+use crate::decimal::Decimal;
 use crate::error::{Error, Result};
+use crate::functions::Function;
 use crate::lexer::{Token, tokenize};
-use crate::value::{DataType, Value};
+use crate::value::{DataType, DecimalSize, Value};
 
 /// Deeper nesting is refused, since each level uses call stack.
 const MAX_DEPTH: usize = 200;
 
 const RESERVED: &[&str] = &[
-    "and", "case", "create", "distinct", "false", "from", "insert", "into", "is", "not", "null",
-    "or", "select", "table", "true", "values", "where",
+    "and",
+    "case",
+    "create",
+    "current_date",
+    "current_timestamp",
+    "distinct",
+    "false",
+    "from",
+    "insert",
+    "into",
+    "is",
+    "not",
+    "null",
+    "or",
+    "select",
+    "table",
+    "true",
+    "values",
+    "where",
 ];
 
 /// Words that may follow a table in FROM, so they are not read as its alias.
@@ -34,6 +54,8 @@ pub fn parse_with(sql: &str, parameters: Option<&[Value]>) -> Result<Option<Stat
     let mut parser = Parser {
         tokens: tokenize(sql)?,
         parameters,
+        now: datetime::now(),
+        in_default: false,
         pos: 0,
         depth: 0,
     };
@@ -51,6 +73,9 @@ pub fn parse_with(sql: &str, parameters: Option<&[Value]>) -> Result<Option<Stat
 struct Parser<'a> {
     tokens: Vec<Token>,
     parameters: Option<&'a [Value]>,
+    /// NOW() is the same everywhere in a statement.
+    now: i64,
+    in_default: bool,
     pos: usize,
     depth: usize,
 }
@@ -147,13 +172,15 @@ impl Parser<'_> {
         }
         let name = self.name()?;
         let serial = self.eat_word("serial");
+        let (data_type, size) = if serial {
+            (DataType::Int, None)
+        } else {
+            self.data_type()?
+        };
         let mut column = ColumnDef {
             name,
-            data_type: if serial {
-                DataType::Int
-            } else {
-                self.data_type()?
-            },
+            data_type,
+            size,
             not_null: serial,
             default: None,
             serial,
@@ -172,12 +199,47 @@ impl Parser<'_> {
                     column.key = IndexKind::Unique;
                 }
             } else if !serial && column.default.is_none() && self.eat_word("default") {
-                // Not `or_expr`: the NOT of a following NOT NULL is not part of it.
-                column.default = Some(self.sum()?);
+                column.default = Some(self.default_value()?);
             } else {
                 return Ok(column);
             }
         }
+    }
+
+    fn default_value(&mut self) -> Result<DefaultDef> {
+        if self.now()?.is_some() {
+            return Ok(DefaultDef::Now);
+        }
+        self.in_default = true;
+        // Not `or_expr`: the NOT of a following NOT NULL is not part of it.
+        let value = self.joined()?;
+        self.in_default = false;
+        Ok(DefaultDef::Expr(value))
+    }
+
+    /// Reads `NOW()`, `CURRENT_TIMESTAMP` or `CURRENT_DATE`.
+    fn now(&mut self) -> Result<Option<Value>> {
+        let is_now = self.peek_word(0, "now")
+            && self.tokens.get(self.pos + 1) == Some(&Token::LParen)
+            && self.tokens.get(self.pos + 2) == Some(&Token::RParen);
+        let value = if is_now {
+            self.pos += 2;
+            Value::Timestamp(self.now)
+        } else if self.peek_word(0, "current_timestamp") {
+            Value::Timestamp(self.now)
+        } else if self.peek_word(0, "current_date") {
+            Value::Date(datetime::date_of(self.now))
+        } else {
+            return Ok(None);
+        };
+        self.pos += 1;
+        if self.in_default {
+            // It would be worked out once, when the table is created.
+            return Err(Error::Syntax(
+                "the current time must be alone in a DEFAULT".into(),
+            ));
+        }
+        Ok(Some(value))
     }
 
     fn drop(&mut self) -> Result<Statement> {
@@ -465,7 +527,7 @@ impl Parser<'_> {
     }
 
     fn comparison(&mut self) -> Result<Expr> {
-        let left = self.sum()?;
+        let left = self.joined()?;
         if self.eat_word("is") {
             let negated = self.eat_word("not");
             self.expect_word("null")?;
@@ -481,7 +543,7 @@ impl Parser<'_> {
         self.pos += usize::from(negated);
         let expr = Box::new(left);
         if self.eat_word("like") {
-            let pattern = Box::new(self.sum()?);
+            let pattern = Box::new(self.joined()?);
             return Ok(Expr::Like {
                 expr,
                 pattern,
@@ -499,9 +561,9 @@ impl Parser<'_> {
             });
         }
         if self.eat_word("between") {
-            let low = Box::new(self.sum()?);
+            let low = Box::new(self.joined()?);
             self.expect_word("and")?;
-            let high = Box::new(self.sum()?);
+            let high = Box::new(self.joined()?);
             return Ok(Expr::Between {
                 expr,
                 low,
@@ -519,7 +581,7 @@ impl Parser<'_> {
             _ => return Ok(*expr),
         };
         self.pos += 1;
-        let right = self.sum()?;
+        let right = self.joined()?;
         Ok(Expr::Compare(expr, op, Box::new(right)))
     }
 
@@ -552,6 +614,19 @@ impl Parser<'_> {
         })
     }
 
+    /// Reads `a || b || c`.
+    fn joined(&mut self) -> Result<Expr> {
+        let first = self.sum()?;
+        if self.peek() != Some(&Token::Join) {
+            return Ok(first);
+        }
+        let mut parts = vec![first];
+        while self.eat(&Token::Join) {
+            parts.push(self.sum()?);
+        }
+        Ok(Expr::Call(Function::Join, parts))
+    }
+
     fn sum(&mut self) -> Result<Expr> {
         self.math(Self::product, |token| match token {
             Token::Plus => Some(MathOp::Add),
@@ -561,9 +636,10 @@ impl Parser<'_> {
     }
 
     fn product(&mut self) -> Result<Expr> {
-        self.math(Self::operand, |token| match token {
+        self.math(Self::with_suffixes, |token| match token {
             Token::Star => Some(MathOp::Multiply),
             Token::Slash => Some(MathOp::Divide),
+            Token::Percent => Some(MathOp::Modulo),
             _ => None,
         })
     }
@@ -587,6 +663,27 @@ impl Parser<'_> {
         }
     }
 
+    /// Reads a value and the `::type`, `-> key` and `->> key` behind it.
+    fn with_suffixes(&mut self) -> Result<Expr> {
+        let expr = self.operand()?;
+        let mut suffixes = Vec::new();
+        loop {
+            if self.eat(&Token::Cast) {
+                let (data_type, size) = self.data_type()?;
+                suffixes.push(Suffix::Cast(data_type, size));
+            } else if self.peek() == Some(&Token::Arrow) || self.peek() == Some(&Token::TextArrow) {
+                let as_text = self.peek() == Some(&Token::TextArrow);
+                self.pos += 1;
+                let key = self.operand()?;
+                suffixes.push(Suffix::Part { key, as_text });
+            } else if suffixes.is_empty() {
+                return Ok(expr);
+            } else {
+                return Ok(Expr::Suffixes(Box::new(expr), suffixes));
+            }
+        }
+    }
+
     fn operand(&mut self) -> Result<Expr> {
         if self.eat(&Token::LParen) {
             let inner = self.nested(Self::or_expr)?;
@@ -607,8 +704,33 @@ impl Parser<'_> {
         if self.eat_word("case") {
             return self.case();
         }
-        if let Some(function) = self.function_name()? {
-            return self.aggregate(function);
+        if let Some(now) = self.now()? {
+            return Ok(Expr::Literal(now));
+        }
+        // `- x`; the sign of a number belongs to the number.
+        let next = self.tokens.get(self.pos + 1);
+        if self.peek() == Some(&Token::Minus) && !matches!(next, Some(Token::Number(_))) {
+            self.pos += 1;
+            let value = self.nested(Self::with_suffixes)?;
+            let zero = Box::new(Expr::Literal(Value::Int(0)));
+            return Ok(Expr::Math(zero, vec![(MathOp::Subtract, value)]));
+        }
+        match (self.peek(), next) {
+            (Some(Token::Word(word)), Some(Token::LParen)) if !is_reserved(word) => {
+                let word = word.to_lowercase();
+                self.pos += 2;
+                return self.call(&word);
+            }
+            // `DATE '2026-12-14'`
+            (Some(Token::Word(word)), Some(Token::String(text))) => {
+                if let Some(data_type) = DataType::parse(word) {
+                    let text = Expr::Literal(Value::Text(text.clone()));
+                    self.pos += 2;
+                    let cast = Suffix::Cast(data_type, None);
+                    return Ok(Expr::Suffixes(Box::new(text), vec![cast]));
+                }
+            }
+            _ => {}
         }
         let is_name = match self.peek() {
             Some(Token::QuotedName(_)) => true,
@@ -622,25 +744,50 @@ impl Parser<'_> {
         }
     }
 
-    /// Reads `name (`. The names are not reserved: without the parenthesis
-    /// `count` is an ordinary column.
-    fn function_name(&mut self) -> Result<Option<AggregateFunction>> {
-        let (Some(Token::Word(word)), Some(Token::LParen)) =
-            (self.peek(), self.tokens.get(self.pos + 1))
-        else {
-            return Ok(None);
+    /// Reads a function's values after `name (`. The names are not reserved:
+    /// without the parenthesis `count` is an ordinary column.
+    fn call(&mut self, name: &str) -> Result<Expr> {
+        let aggregate = match name {
+            "count" => Some(AggregateFunction::Count),
+            "sum" => Some(AggregateFunction::Sum),
+            "avg" => Some(AggregateFunction::Avg),
+            "min" => Some(AggregateFunction::Min),
+            "max" => Some(AggregateFunction::Max),
+            _ => None,
         };
-        let function = match word.to_lowercase().as_str() {
-            "count" => AggregateFunction::Count,
-            "sum" => AggregateFunction::Sum,
-            "avg" => AggregateFunction::Avg,
-            "min" => AggregateFunction::Min,
-            "max" => AggregateFunction::Max,
-            _ if is_reserved(word) => return Ok(None),
-            _ => return Err(Error::Syntax(format!("no function \"{word}\""))),
+        if let Some(function) = aggregate {
+            return self.aggregate(function);
+        }
+        if name == "cast" {
+            let value = self.nested(Self::or_expr)?;
+            self.expect_word("as")?;
+            let (data_type, size) = self.data_type()?;
+            self.expect(Token::RParen, ")")?;
+            let cast = Suffix::Cast(data_type, size);
+            return Ok(Expr::Suffixes(Box::new(value), vec![cast]));
+        }
+        if name == "extract" {
+            let part = match self.peek() {
+                Some(Token::Word(word)) => Part::parse(word),
+                _ => None,
+            };
+            let part = part.ok_or_else(|| self.unexpected("a part of a date such as YEAR"))?;
+            self.pos += 1;
+            self.expect_word("from")?;
+            let value = self.nested(Self::or_expr)?;
+            self.expect(Token::RParen, ")")?;
+            return Ok(Expr::Call(Function::Extract(part), vec![value]));
+        }
+        let Some(function) = Function::parse(name) else {
+            return Err(Error::Syntax(format!("no function \"{name}\"")));
         };
-        self.pos += 2;
-        Ok(Some(function))
+        let values = if self.peek() == Some(&Token::RParen) {
+            Vec::new()
+        } else {
+            self.comma_list(|p| p.nested(Self::or_expr))?
+        };
+        self.expect(Token::RParen, ")")?;
+        Ok(Expr::Call(function, values))
     }
 
     fn aggregate(&mut self, function: AggregateFunction) -> Result<Expr> {
@@ -687,19 +834,44 @@ impl Parser<'_> {
         }
     }
 
-    fn data_type(&mut self) -> Result<DataType> {
+    /// Reads a type, with its size if it is DECIMAL(10, 2).
+    fn data_type(&mut self) -> Result<(DataType, Option<DecimalSize>)> {
         let data_type = match self.peek() {
-            Some(Token::Word(w)) => match w.to_lowercase().as_str() {
-                "int" | "integer" => DataType::Int,
-                "float" => DataType::Float,
-                "text" => DataType::Text,
-                "bool" | "boolean" => DataType::Bool,
-                _ => return Err(self.unexpected("a type (INT, FLOAT, TEXT or BOOL)")),
-            },
-            _ => return Err(self.unexpected("a type (INT, FLOAT, TEXT or BOOL)")),
+            Some(Token::Word(word)) => DataType::parse(word),
+            _ => None,
         };
+        let data_type = data_type.ok_or_else(|| {
+            self.unexpected(
+                "a type (INT, FLOAT, DECIMAL, TEXT, BOOL, DATE, TIMESTAMP, BLOB or JSON)",
+            )
+        })?;
         self.pos += 1;
-        Ok(data_type)
+        if data_type != DataType::Decimal || !self.eat(&Token::LParen) {
+            return Ok((data_type, None));
+        }
+        let precision = self.small_number()?;
+        let scale = if self.eat(&Token::Comma) {
+            self.small_number()?
+        } else {
+            0
+        };
+        self.expect(Token::RParen, ")")?;
+        let size = DecimalSize::new(precision, scale).ok_or_else(|| {
+            Error::Syntax(
+                "a DECIMAL has 1 to 38 digits, and not more than that after the point".into(),
+            )
+        })?;
+        Ok((data_type, Some(size)))
+    }
+
+    fn small_number(&mut self) -> Result<i64> {
+        let number = match self.peek() {
+            Some(Token::Number(digits)) => digits.parse().ok(),
+            _ => None,
+        };
+        let number = number.ok_or_else(|| self.unexpected("a number of digits"))?;
+        self.pos += 1;
+        Ok(number)
     }
 
     /// A table or column name. Plain names ignore case, quoted ones keep it.
@@ -802,17 +974,19 @@ fn single_or(mut parts: Vec<Expr>, wrap: fn(Vec<Expr>) -> Expr) -> Expr {
     }
 }
 
+/// Whole numbers are INT, 1.5 is DECIMAL and 1.5e0 is FLOAT. What is too long
+/// for its type takes the next one.
 fn number(text: &str) -> Result<Value> {
-    let out_of_range = || Error::Syntax(format!("number {text} is out of range"));
-    if text.contains(['.', 'e', 'E']) {
-        let n: f64 = text.parse().map_err(|_| out_of_range())?;
-        if n.is_finite() {
-            Ok(Value::Float(n))
-        } else {
-            Err(out_of_range())
-        }
-    } else {
-        text.parse().map(Value::Int).map_err(|_| out_of_range())
+    let is_float = text.contains(['e', 'E']);
+    if let Ok(n) = text.parse() {
+        return Ok(Value::Int(n));
+    }
+    if !is_float && let Some(n) = Decimal::parse(text) {
+        return Ok(Value::Decimal(n));
+    }
+    match text.parse::<f64>() {
+        Ok(n) if n.is_finite() && text.contains(['.', 'e', 'E']) => Ok(Value::Float(n)),
+        _ => Err(Error::Syntax(format!("number {text} is out of range"))),
     }
 }
 
@@ -862,6 +1036,19 @@ mod tests {
     }
 
     #[test]
+    fn suffixes_bind_tightest_and_join_weakest() {
+        assert_eq!(filter("a * b::int = c"), filter("(a * (b::int)) = c"));
+        assert_eq!(filter("a::int"), filter("CAST(a AS INT)"));
+        assert_eq!(filter("a || b + c = d"), filter("(a || (b + c)) = d"));
+        assert_eq!(filter("a->'b'->>0 = c"), filter("((a->'b'->>0)) = c"));
+        assert_eq!(filter("-a * b"), filter("(-a) * b"));
+        assert_eq!(filter("a % b + c"), filter("(a % b) + c"));
+        let parsed = |sql: &str| parse(sql).unwrap().unwrap();
+        // New functions and types did not become forbidden names.
+        parsed("SELECT date, left, now, json, upper FROM t WHERE extract = cast");
+    }
+
+    #[test]
     fn multiplication_binds_tighter_than_addition() {
         assert_eq!(filter("a + b * 2 > c"), filter("(a + (b * 2)) > c"));
         assert_ne!(filter("a + b * 2 > c"), filter("(a + b) * 2 > c"));
@@ -881,7 +1068,13 @@ mod tests {
             filter("-9223372036854775808"),
             Expr::Literal(Value::Int(i64::MIN))
         );
-        assert!(parse("SELECT * FROM t WHERE a = 9223372036854775808").is_err());
+        // One more does not fit into INT.
+        let Expr::Literal(larger) = filter("9223372036854775808") else {
+            panic!()
+        };
+        assert_eq!(larger.data_type(), Some(DataType::Decimal));
+        let too_long = format!("SELECT * FROM t WHERE a = {}", "9".repeat(39));
+        assert!(parse(&too_long).is_err());
         assert!(parse("SELECT * FROM t WHERE a = 1e999").is_err());
     }
 
@@ -959,10 +1152,25 @@ mod tests {
             "SELECT SUM(*) FROM a",
             "SELECT COUNT() FROM a",
             "SELECT COUNT(a, b) FROM a",
-            "SELECT LENGTH(a) FROM a",
+            "SELECT LENGHT(a) FROM a",
+            "SELECT CAST(a INT) FROM a",
+            "SELECT CAST(a AS) FROM a",
+            "SELECT EXTRACT(age FROM a) FROM a",
+            "SELECT a:: FROM a",
+            "SELECT a -> FROM a",
+            "SELECT a || FROM a",
+            "SELECT - FROM a",
+            "SELECT NOW(1)",
+            "CREATE TABLE t (a DECIMAL(0))",
+            "CREATE TABLE t (a DECIMAL(5, 6))",
+            "CREATE TABLE t (a DECIMAL(39))",
+            "CREATE TABLE t (a DECIMAL(5,))",
+            "CREATE TABLE t (a INT(5))",
+            "CREATE TABLE t (a TIMESTAMP DEFAULT DATE_ADD('day', 1, NOW()))",
+            "CREATE TABLE t (a DATE DEFAULT CURRENT_DATE + 1)",
             "SELECT a FROM a GROUP a",
             "CREATE TABLE t ()",
-            "CREATE TABLE t (a DATE)",
+            "CREATE TABLE t (a DAY)",
             "CREATE TABLE select (a INT)",
             "CREATE INDEX i ON t (a, b)",
             "CREATE INDEX i (a)",
@@ -981,12 +1189,23 @@ mod tests {
         assert!(parse(&sql).is_err());
         let sql = format!("SELECT * FROM t WHERE {} a", "NOT ".repeat(100_000));
         assert!(parse(&sql).is_err());
-        for part in ["CASE WHEN ", "CASE ", "a IN (", "COUNT("] {
+        for part in [
+            "CASE WHEN ",
+            "CASE ",
+            "a IN (",
+            "COUNT(",
+            "UPPER(",
+            "CAST(",
+            "- ",
+            "EXTRACT(YEAR FROM ",
+        ] {
             let sql = format!("SELECT * FROM t WHERE {} a", part.repeat(100_000));
             assert!(parse(&sql).is_err());
         }
         // A long flat expression is not nested, so it is fine.
-        let sql = format!("SELECT * FROM t WHERE a {} = 1", "+ a".repeat(100_000));
-        assert!(parse(&sql).is_ok());
+        for part in ["+ a", "|| a", "::int", "-> 1"] {
+            let sql = format!("SELECT * FROM t WHERE a {} = 1", part.repeat(100_000));
+            assert!(parse(&sql).is_ok());
+        }
     }
 }

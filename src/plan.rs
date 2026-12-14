@@ -349,9 +349,7 @@ impl Planner<'_> {
             let expected = source.table.columns[column].data_type;
             let key = keys.iter().find(|(c, value)| {
                 let actual = value.data_type(&self.types);
-                let fits = actual == Some(expected)
-                    || (actual, expected) == (Some(DataType::Int), DataType::Float);
-                *c == column && fits
+                *c == column && actual.is_some_and(|actual| actual.widens_to(expected))
             });
             let lookup_cost = outer * JOIN_LOOKUP_COST * (1.0 + per_value);
             if let Some((_, key)) = key
@@ -570,13 +568,23 @@ fn part_ranges(part: &Bound, column: usize, data_type: DataType) -> Option<Vec<K
     }
 }
 
-/// The index key for a value compared with a column of the given type. `None`
-/// for NULL, which equals nothing, and for an INT column compared with 2.5.
+/// The index key for a value compared with a column of the given type, or
+/// `None` if the index cannot help. The key may be the nearest one that the
+/// column can hold (3 for `id > 2.5`), since conditions are checked again.
 pub fn column_key(value: &Value, data_type: DataType) -> Option<Vec<u8>> {
-    match (value, data_type) {
-        (Value::Int(n), DataType::Float) => Some(index_key(&Value::Float(*n as f64))),
-        (value, _) => (value.data_type() == Some(data_type)).then(|| index_key(value)),
+    let from = value.data_type()?;
+    if from == data_type {
+        return Some(index_key(value));
     }
+    let near = matches!(
+        (from, data_type),
+        (DataType::Decimal, DataType::Int) | (DataType::Timestamp, DataType::Date)
+    );
+    if !near && !from.widens_to(data_type) {
+        return None;
+    }
+    let value = value.clone().cast(data_type, None).ok()?;
+    Some(index_key(&value))
 }
 
 /// `5 < a` means `a > 5`.

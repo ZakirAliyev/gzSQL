@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{AggregateFunction, Column};
 use crate::codec::put_value;
+use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::expr::{Aggregate, Bound};
 use crate::value::Value;
@@ -79,7 +80,7 @@ impl<'a> Groups<'a> {
                 Some(argument) => {
                     let value = argument.eval(row)?;
                     if !aggregate.distinct || state.seen.insert(distinct_key(&[&value])) {
-                        state.add(aggregate.function, value);
+                        state.add(aggregate.function, value)?;
                     }
                 }
             }
@@ -117,6 +118,8 @@ pub fn distinct_key(row: &[impl Borrow<Value>]) -> Vec<u8> {
         match value.borrow() {
             // 0.0 and -0.0 are equal.
             Value::Float(n) => put_value(&mut key, &Value::Float(n + 0.0)),
+            // So are 1.5 and 1.50.
+            Value::Decimal(n) => put_value(&mut key, &Value::Decimal(n.normal())),
             value => put_value(&mut key, value),
         }
     }
@@ -131,6 +134,8 @@ struct State {
     int_sum: i128,
     /// Set once a FLOAT was added; then `int_sum` stays 0.
     float_sum: Option<f64>,
+    /// The same for DECIMAL.
+    decimal_sum: Option<Decimal>,
     /// For MIN and MAX.
     best: Option<Value>,
     /// For DISTINCT: what was added already.
@@ -138,9 +143,9 @@ struct State {
 }
 
 impl State {
-    fn add(&mut self, function: AggregateFunction, value: Value) {
+    fn add(&mut self, function: AggregateFunction, value: Value) -> Result<()> {
         if value == Value::Null {
-            return;
+            return Ok(());
         }
         self.count += 1;
         match function {
@@ -148,6 +153,10 @@ impl State {
             AggregateFunction::Sum | AggregateFunction::Avg => match value {
                 Value::Int(n) => self.int_sum += i128::from(n),
                 Value::Float(n) => self.float_sum = Some(self.float_sum.unwrap_or(0.0) + n),
+                Value::Decimal(n) => {
+                    let sum = self.decimal_sum.unwrap_or(Decimal::from(0)).plus(n);
+                    self.decimal_sum = Some(sum.ok_or_else(|| out_of_range(function))?);
+                }
                 _ => {}
             },
             AggregateFunction::Min | AggregateFunction::Max => {
@@ -162,28 +171,39 @@ impl State {
                 }
             }
         }
+        Ok(())
     }
 
     fn finish(self, function: AggregateFunction) -> Result<Value> {
-        let out_of_range = || Error::Query(format!("the result of {function} is out of range"));
         let float = |n: f64| {
             let value = n.is_finite().then_some(Value::Float(n));
-            value.ok_or_else(out_of_range)
+            value.ok_or_else(|| out_of_range(function))
         };
+        let count = self.count;
         match function {
             AggregateFunction::Count => Ok(Value::Int(self.count)),
             AggregateFunction::Min | AggregateFunction::Max => Ok(self.best.unwrap_or(Value::Null)),
             _ if self.count == 0 => Ok(Value::Null),
-            AggregateFunction::Sum => match self.float_sum {
-                Some(sum) => float(sum),
-                None => i64::try_from(self.int_sum)
+            AggregateFunction::Sum => match (self.float_sum, self.decimal_sum) {
+                (Some(sum), _) => float(sum),
+                (None, Some(sum)) => Ok(Value::Decimal(sum)),
+                (None, None) => i64::try_from(self.int_sum)
                     .map(Value::Int)
-                    .map_err(|_| out_of_range()),
+                    .map_err(|_| out_of_range(function)),
             },
             AggregateFunction::Avg => {
+                if let Some(sum) = self.decimal_sum {
+                    let average = sum.divide(Decimal::from(count));
+                    let average = average.ok_or_else(|| out_of_range(function))?;
+                    return Ok(Value::Decimal(average));
+                }
                 let sum = self.float_sum.unwrap_or(self.int_sum as f64);
                 float(sum / self.count as f64)
             }
         }
     }
+}
+
+fn out_of_range(function: AggregateFunction) -> Error {
+    Error::Query(format!("the result of {function} is out of range"))
 }

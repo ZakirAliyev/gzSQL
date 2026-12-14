@@ -1,15 +1,13 @@
 //! Answers, without running a statement: which types do its parameters have,
-//! and which columns does it return? Network clients ask this in advance.
-//!
-//! A parameter gets its type from what it is used with: in `id = $1` it has the
-//! type of `id`.
+//! and which columns does it return? Network clients ask this in advance. The
+//! types come from `Binder`, which also prepares statements to be run.
 
 use std::collections::BTreeMap;
 
-use crate::ast::{AggregateFunction, Expr, Select, SelectItem, SelectList, Statement};
+use crate::ast::{Expr, Select, SelectItem, SelectList, Statement, Suffix};
 use crate::engine::{Table, find_sources, no_table, scope_of, scope_of_sources};
 use crate::error::Result;
-use crate::expr::{ScopeTable, column_index, number_type, resolve};
+use crate::expr::{Binder, column_index};
 use crate::value::DataType;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,16 +23,15 @@ pub fn describe(
     statement: &Statement,
     declared: &[Option<DataType>],
 ) -> Result<Description> {
-    let mut types = Types {
-        parameters: declared.to_vec(),
-    };
     let find = |name: &String| tables.get(name).ok_or_else(|| no_table(name));
-    let mut result = None;
-    match statement {
-        Statement::Select(select) => result = Some(types.select(tables, select)?),
+    let mut binder = Binder::new(&[]);
+    binder.parameters = Some(declared.to_vec());
+    let columns = match statement {
+        Statement::Select(select) => return describe_select(tables, select, binder.parameters),
         Statement::Explain(select) => {
-            types.select(tables, select)?;
-            result = Some(vec![("plan".into(), DataType::Text)]);
+            let mut description = describe_select(tables, select, binder.parameters)?;
+            description.columns = Some(vec![("plan".into(), DataType::Text)]);
+            return Ok(description);
         }
         Statement::Insert {
             table,
@@ -54,13 +51,26 @@ pub fn describe(
             for row in rows {
                 for (value, i) in row.iter().zip(&targets) {
                     if let Some(value) = value {
-                        types.visit(value, &[])?;
-                        types.note(value, Some(columns[*i].data_type));
+                        binder.bind(value)?;
+                        binder.note(value, Some(columns[*i].data_type));
                     }
                 }
             }
-            if let Some(list) = returning {
-                result = Some(types.output(list, &scope_of(table, found))?);
+            match returning {
+                None => None,
+                Some(list) => {
+                    let scope = scope_of(table, found);
+                    let mut binder = Binder {
+                        scope: &scope,
+                        aggregates: None,
+                        parameters: binder.parameters,
+                    };
+                    let columns = output(&mut binder, list)?;
+                    return Ok(Description {
+                        parameters: binder.parameters.unwrap_or_default(),
+                        columns: Some(columns),
+                    });
+                }
             }
         }
         Statement::Update {
@@ -70,15 +80,38 @@ pub fn describe(
         } => {
             let found = find(table)?;
             let scope = scope_of(table, found);
+            let mut binder = Binder {
+                scope: &scope,
+                aggregates: None,
+                parameters: binder.parameters,
+            };
             for (name, value) in changes {
                 let i = column_index(name, &found.columns)?;
-                types.visit(value, &scope)?;
-                types.note(value, Some(found.columns[i].data_type));
+                binder.bind(value)?;
+                binder.note(value, Some(found.columns[i].data_type));
             }
-            types.conditions(filter, &scope)?;
+            if let Some(filter) = filter {
+                binder.bind_bool(filter)?;
+            }
+            return Ok(Description {
+                parameters: binder.parameters.unwrap_or_default(),
+                columns: None,
+            });
         }
         Statement::Delete { table, filter } => {
-            types.conditions(filter, &scope_of(table, find(table)?))?;
+            let scope = scope_of(table, find(table)?);
+            let mut binder = Binder {
+                scope: &scope,
+                aggregates: None,
+                parameters: binder.parameters,
+            };
+            if let Some(filter) = filter {
+                binder.bind_bool(filter)?;
+            }
+            return Ok(Description {
+                parameters: binder.parameters.unwrap_or_default(),
+                columns: None,
+            });
         }
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
@@ -87,210 +120,89 @@ pub fn describe(
         | Statement::AlterTable { .. }
         | Statement::Begin
         | Statement::Commit
-        | Statement::Rollback => {}
-    }
+        | Statement::Rollback => None,
+    };
     Ok(Description {
-        parameters: types.parameters,
-        columns: result,
+        parameters: binder.parameters.unwrap_or_default(),
+        columns,
     })
 }
 
-struct Types {
-    parameters: Vec<Option<DataType>>,
+fn describe_select(
+    tables: &BTreeMap<String, Table>,
+    select: &Select,
+    parameters: Option<Vec<Option<DataType>>>,
+) -> Result<Description> {
+    let sources = find_sources(tables, select)?;
+    let scope = scope_of_sources(&sources);
+    let mut binder = Binder::new(&scope);
+    binder.parameters = parameters;
+    // First everything that can tell the type of a parameter.
+    for (i, join) in select.joins.iter().enumerate() {
+        binder.scope = &scope[..i + 2];
+        binder.bind_bool(&join.on)?;
+    }
+    binder.scope = &scope;
+    if let Some(filter) = &select.filter {
+        binder.bind_bool(filter)?;
+    }
+    for expr in &select.group_by {
+        binder.bind(expr)?;
+    }
+    binder.aggregates = Some(Vec::new());
+    if let Some(having) = &select.having {
+        binder.bind_bool(having)?;
+    }
+    for item in &select.order_by {
+        binder.bind(find_alias(&item.expr, select).unwrap_or(&item.expr))?;
+    }
+    for count in select.limit.iter().chain(&select.offset) {
+        binder.bind(count)?;
+        binder.note(count, Some(DataType::Int));
+    }
+    let columns = output(&mut binder, &select.columns)?;
+    Ok(Description {
+        parameters: binder.parameters.unwrap_or_default(),
+        columns: Some(columns),
+    })
 }
 
-impl Types {
-    fn select(
-        &mut self,
-        tables: &BTreeMap<String, Table>,
-        select: &Select,
-    ) -> Result<Vec<(String, DataType)>> {
-        let sources = find_sources(tables, select)?;
-        let scope = scope_of_sources(&sources);
-        // First everything that can tell the type of a parameter.
-        for (i, join) in select.joins.iter().enumerate() {
-            self.conditions([&join.on], &scope[..i + 2])?;
-        }
-        self.conditions(select.filter.iter().chain(&select.having), &scope)?;
-        for expr in &select.group_by {
-            self.visit(expr, &scope)?;
-        }
-        for item in &select.order_by {
-            self.visit(find_alias(&item.expr, select).unwrap_or(&item.expr), &scope)?;
-        }
-        for count in select.limit.iter().chain(&select.offset) {
-            self.visit(count, &[])?;
-            self.note(count, Some(DataType::Int));
-        }
-
-        self.output(&select.columns, &scope)
+/// The names and types of the result columns.
+fn output(binder: &mut Binder, list: &SelectList) -> Result<Vec<(String, DataType)>> {
+    let Some(items) = list else {
+        let columns = binder.scope.iter().flat_map(|t| t.columns);
+        return Ok(columns.map(|c| (c.name.clone(), c.data_type)).collect());
+    };
+    let mut columns = Vec::new();
+    for item in items {
+        let (_, data_type) = binder.bind(&item.expr)?;
+        // A bare NULL has no type; TEXT is as good as any.
+        columns.push((output_name(item), data_type.unwrap_or(DataType::Text)));
     }
-
-    /// The names and types of the result columns.
-    fn output(
-        &mut self,
-        list: &SelectList,
-        scope: &[ScopeTable],
-    ) -> Result<Vec<(String, DataType)>> {
-        let Some(items) = list else {
-            let columns = scope.iter().flat_map(|t| t.columns);
-            return Ok(columns.map(|c| (c.name.clone(), c.data_type)).collect());
-        };
-        let mut columns = Vec::new();
-        for item in items {
-            let data_type = self.visit(&item.expr, scope)?;
-            // A bare NULL has no type; TEXT is as good as any.
-            columns.push((output_name(item), data_type.unwrap_or(DataType::Text)));
-        }
-        Ok(columns)
-    }
-
-    fn conditions<'a>(
-        &mut self,
-        list: impl IntoIterator<Item = &'a Expr>,
-        scope: &[ScopeTable],
-    ) -> Result<()> {
-        for expr in list {
-            self.visit(expr, scope)?;
-            self.note(expr, Some(DataType::Bool));
-        }
-        Ok(())
-    }
-
-    /// Learns the type of a parameter, unless it is known already.
-    fn note(&mut self, expr: &Expr, data_type: Option<DataType>) {
-        if let Expr::Parameter(n) = expr {
-            let known = &mut self.parameters[n - 1];
-            *known = known.or(data_type);
-        }
-    }
-
-    /// Visits `expr` and what it is compared with.
-    fn compared<'a>(
-        &mut self,
-        expr: &Expr,
-        others: impl IntoIterator<Item = &'a Expr>,
-        scope: &[ScopeTable],
-    ) -> Result<()> {
-        let data_type = self.visit(expr, scope)?;
-        let mut other_type = None;
-        for other in others {
-            other_type = number_type(other_type, self.visit(other, scope)?);
-            self.note(other, data_type);
-        }
-        self.note(expr, other_type);
-        Ok(())
-    }
-
-    /// Visits parts that together make one value, and returns its type.
-    fn same_type<'a, I: Iterator<Item = &'a Expr>>(
-        &mut self,
-        parts: impl Fn() -> I,
-        scope: &[ScopeTable],
-    ) -> Result<Option<DataType>> {
-        let mut data_type = None;
-        for part in parts() {
-            data_type = number_type(data_type, self.visit(part, scope)?);
-        }
-        parts().for_each(|part| self.note(part, data_type));
-        Ok(data_type)
-    }
-
-    /// Returns the type of the expression and learns from its parts. Wrong
-    /// types are not reported here but when the statement runs.
-    fn visit(&mut self, expr: &Expr, scope: &[ScopeTable]) -> Result<Option<DataType>> {
-        let bool_type = Some(DataType::Bool);
-        Ok(match expr {
-            Expr::Parameter(n) => {
-                if self.parameters.len() < *n {
-                    self.parameters.resize(*n, None);
-                }
-                self.parameters[n - 1]
-            }
-            Expr::Column(name) => Some(resolve(name, scope)?.1),
-            Expr::Literal(value) => value.data_type(),
-            Expr::Math(first, rest) => {
-                let parts = || std::iter::once(&**first).chain(rest.iter().map(|(_, p)| p));
-                let data_type = self.same_type(parts, scope)?;
-                let data_type = data_type.or(Some(DataType::Float));
-                parts().for_each(|part| self.note(part, data_type));
-                data_type
-            }
-            Expr::Compare(left, _, right) => {
-                self.compared(left, [&**right], scope)?;
-                bool_type
-            }
-            Expr::IsNull { expr, .. } => {
-                self.visit(expr, scope)?;
-                bool_type
-            }
-            Expr::Like { expr, pattern, .. } => {
-                for part in [expr, pattern] {
-                    self.visit(part, scope)?;
-                    self.note(part, Some(DataType::Text));
-                }
-                bool_type
-            }
-            Expr::In { expr, list, .. } => {
-                self.compared(expr, list.iter(), scope)?;
-                bool_type
-            }
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                self.compared(expr, [&**low, &**high], scope)?;
-                bool_type
-            }
-            Expr::Case {
-                operand,
-                branches,
-                otherwise,
-            } => {
-                let when = branches.iter().map(|(when, _)| when);
-                match operand {
-                    Some(operand) => self.compared(operand, when, scope)?,
-                    None => self.conditions(when, scope)?,
-                }
-                let results = || {
-                    let then = branches.iter().map(|(_, then)| then);
-                    then.chain(otherwise.as_deref())
-                };
-                self.same_type(results, scope)?
-            }
-            Expr::Not(expr) => {
-                self.conditions([&**expr], scope)?;
-                bool_type
-            }
-            Expr::And(parts) | Expr::Or(parts) => {
-                self.conditions(parts, scope)?;
-                bool_type
-            }
-            Expr::Aggregate {
-                function, argument, ..
-            } => {
-                let mut data_type = None;
-                if let Some(argument) = argument {
-                    data_type = self.visit(argument, scope)?;
-                }
-                match function {
-                    AggregateFunction::Count => Some(DataType::Int),
-                    AggregateFunction::Avg => Some(DataType::Float),
-                    _ => data_type,
-                }
-            }
-        })
-    }
+    Ok(columns)
 }
 
 /// The heading of a result column.
 pub fn output_name(item: &SelectItem) -> String {
-    match (&item.alias, &item.expr) {
-        (Some(alias), _) => alias.clone(),
-        (None, Expr::Column(column)) => column.name.clone(),
-        (None, Expr::Aggregate { function, .. }) => function.to_string(),
-        (None, Expr::Case { .. }) => "case".into(),
-        (None, _) => "expr".into(),
+    fn name_of(expr: &Expr) -> &str {
+        match expr {
+            Expr::Column(column) => &column.name,
+            Expr::Aggregate { function, .. } => function.name(),
+            Expr::Call(function, _) => match function.name() {
+                "||" => "expr",
+                name => name,
+            },
+            Expr::Case { .. } => "case",
+            // A cast changes the type but not what the value is.
+            Expr::Suffixes(expr, suffixes) => match &suffixes[..] {
+                [Suffix::Cast(..)] => name_of(expr),
+                _ => "expr",
+            },
+            _ => "expr",
+        }
     }
+    let name = item.alias.as_deref().unwrap_or_else(|| name_of(&item.expr));
+    name.to_string()
 }
 
 /// `SELECT SUM(a) AS total ... ORDER BY total`: what `total` stands for.

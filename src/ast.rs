@@ -2,17 +2,27 @@
 
 use std::fmt;
 
-use crate::value::{DataType, Value};
+use crate::functions::Function;
+use crate::value::{DataType, DecimalSize, Value};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Column {
     pub name: String,
     pub data_type: DataType,
+    /// For DECIMAL(10, 2).
+    pub size: Option<DecimalSize>,
     pub not_null: bool,
-    /// What a row gets when no value is given.
-    pub default: Value,
+    pub default: Default,
     /// SERIAL: without a value, a row gets the next free number instead.
     pub serial: bool,
+}
+
+/// What a row gets when no value is given.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Default {
+    Value(Value),
+    /// The time at which the row is added.
+    Now,
 }
 
 /// A column as written in CREATE TABLE or ALTER TABLE.
@@ -20,10 +30,17 @@ pub struct Column {
 pub struct ColumnDef {
     pub name: String,
     pub data_type: DataType,
+    pub size: Option<DecimalSize>,
     pub not_null: bool,
-    pub default: Option<Expr>,
+    pub default: Option<DefaultDef>,
     pub serial: bool,
     pub key: IndexKind,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum DefaultDef {
+    Expr(Expr),
+    Now,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -167,6 +184,16 @@ pub enum MathOp {
     Subtract,
     Multiply,
     Divide,
+    Modulo,
+}
+
+/// Something written behind a value.
+#[derive(Debug, PartialEq)]
+pub enum Suffix {
+    /// `::INT`; CAST means the same.
+    Cast(DataType, Option<DecimalSize>),
+    /// `-> 'name'` or `-> 0`, and with `->>` the part becomes TEXT.
+    Part { key: Expr, as_text: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -178,15 +205,21 @@ pub enum AggregateFunction {
     Max,
 }
 
-impl fmt::Display for AggregateFunction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+impl AggregateFunction {
+    pub fn name(self) -> &'static str {
+        match self {
             AggregateFunction::Count => "count",
             AggregateFunction::Sum => "sum",
             AggregateFunction::Avg => "avg",
             AggregateFunction::Min => "min",
             AggregateFunction::Max => "max",
-        })
+        }
+    }
+}
+
+impl fmt::Display for AggregateFunction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -207,6 +240,9 @@ pub enum Expr {
     },
     /// `a - b + c` is a, then (Subtract, b), then (Add, c).
     Math(Box<Expr>, Vec<(MathOp, Expr)>),
+    Call(Function, Vec<Expr>),
+    /// From left to right, as a list for the same reason as Math.
+    Suffixes(Box<Expr>, Vec<Suffix>),
     Compare(Box<Expr>, CompareOp, Box<Expr>),
     IsNull {
         expr: Box<Expr>,

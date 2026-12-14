@@ -1,37 +1,17 @@
 //! Talks to the server as a PostgreSQL client would, byte by byte.
 
-use std::io::{self, Read, Write};
+mod common;
+
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::mpsc::channel;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use gzsql::disk::Disk;
 use gzsql::engine::Database;
 use gzsql::server;
 
-#[derive(Default)]
-struct MemoryDisk(Vec<u8>);
-
-impl Disk for MemoryDisk {
-    fn len(&self) -> io::Result<u64> {
-        Ok(self.0.len() as u64)
-    }
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let at = offset as usize;
-        buf.copy_from_slice(&self.0[at..at + buf.len()]);
-        Ok(())
-    }
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-        let at = offset as usize;
-        self.0.resize(self.0.len().max(at + data.len()), 0);
-        self.0[at..at + data.len()].copy_from_slice(data);
-        Ok(())
-    }
-    fn sync(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
+use common::MemoryDisk;
 
 /// Starts a server with an empty database; returns its port.
 fn start() -> u16 {
@@ -334,6 +314,66 @@ fn sends_binary_values_and_rows_in_parts() {
     assert_eq!(answer[6..], ["SELECT 3", "I"]);
 }
 
+/// Dates, decimals and the like, in both formats of the protocol.
+#[test]
+fn passes_values_of_all_types() {
+    let mut c = Client::new(start());
+    c.query("CREATE TABLE t (n DECIMAL, d DATE, t TIMESTAMP, b BLOB, j JSON)");
+    let insert = "INSERT INTO t VALUES ($1, $2, $3, $4, $5)";
+    let row = [
+        Some("-12345.6780"),
+        Some("2000-01-03"),
+        Some("2026-12-14T10:00:00.5+04:00"),
+        Some("\\x00ff"),
+        Some("{\"a\": [1, 2]}"),
+    ];
+    assert_eq!(c.query_with(insert, &row), ["1", "2", "INSERT 0 1", "I"]);
+    let text = "-12345.6780|2000-01-03|2026-12-14 06:00:00.5|\\x00ff|{\"a\":[1,2]}";
+    assert_eq!(c.query("SELECT * FROM t"), [text, "SELECT 1", "I"]);
+    for (condition, value) in [
+        ("n = $1", "-12345.678"),
+        ("d + $1 = '2000-01-05'", "2"),
+        ("$1 + d = '2000-01-05'", "2"),
+        ("$1 > t", "2026-12-14 06:00:01"),
+        ("DATE_TRUNC('day', t) = $1", "2026-12-14"),
+        ("b = $1", "\\x00FF"),
+        ("j = $1", "{\"a\":[1,2]}"),
+        ("j->$1 IS NOT NULL", "a"),
+        ("$1::INT = 5", "5"),
+        ("LENGTH($1) = 3", "abc"),
+        ("COALESCE($1, n) = n", "-12345.678"),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM t WHERE {condition}");
+        let wanted = ["1", "2", "1", "SELECT 1", "I"];
+        assert_eq!(c.query_with(&sql, &[Some(value)]), wanted, "{sql}");
+    }
+    let wrong = c.query_with("SELECT * FROM t WHERE d = $1", &[Some("soon")]);
+    assert_eq!(wrong, ["1", "42000", "I"]);
+
+    // As PostgreSQL sends them: days and microseconds since 2000, and groups
+    // of four digits.
+    c.send('P', b"\0SELECT d, t, n, b FROM t\0\0\0");
+    c.bind(&[], 1);
+    c.send('E', b"\0\0\0\0\0");
+    c.send('S', b"");
+    let mut rows = Vec::new();
+    loop {
+        match c.receive() {
+            ('D', content) => rows.push(content),
+            ('Z', _) => break,
+            _ => {}
+        }
+    }
+    let mut wanted = vec![0, 4, 0, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0, 8];
+    let seconds = 9844 * 86_400 + 6 * 3600; // 2000-01-01 to 2026-12-14 06:00
+    wanted.extend((seconds * 1_000_000 + 500_000_i64).to_be_bytes());
+    let numeric: [u16; 7] = [3, 1, 0x4000, 4, 1, 2345, 6780];
+    wanted.extend([0, 0, 0, 14]);
+    wanted.extend(numeric.iter().flat_map(|n| n.to_be_bytes()));
+    wanted.extend([0, 0, 0, 2, 0, 255]);
+    assert_eq!(rows, [wanted]);
+}
+
 #[test]
 fn others_read_the_last_commit_during_a_transaction() {
     let port = start();
@@ -439,6 +479,23 @@ fn concurrent_transactions_stay_correct() {
         thread.join().unwrap();
     }
     assert_eq!(c.query("SELECT SUM(n), COUNT(*) FROM t")[0], "400|404");
+}
+
+#[test]
+fn deeply_nested_statements_do_not_overflow_the_stack() {
+    let mut c = Client::new(start());
+    for (start, end) in [
+        ("UPPER(", ")"),
+        ("CASE WHEN true THEN ", " END"),
+        ("CAST(", " AS TEXT)"),
+        ("COALESCE(NULL, ", ")"),
+        ("(", " || '')"),
+    ] {
+        let sql = format!("SELECT {}'Q'{}", start.repeat(199), end.repeat(199));
+        assert_eq!(c.query(&sql), ["Q", "SELECT 1", "I"], "{start}");
+        let sql = format!("SELECT {}'Q'{}", start.repeat(5000), end.repeat(5000));
+        assert_eq!(c.query(&sql), ["42601", "I"], "{start}");
+    }
 }
 
 #[test]

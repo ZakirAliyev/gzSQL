@@ -265,7 +265,10 @@ impl Runner<'_> {
 fn add_to_hash_key(key: &mut Option<Vec<u8>>, value: &Value) {
     let part = match value {
         Value::Null => None,
-        Value::Int(n) => Some(index_key(&Value::Float(*n as f64))),
+        Value::Int(_) | Value::Decimal(_) => value.as_float().map(|n| index_key(&Value::Float(n))),
+        Value::Date(_) => value
+            .as_timestamp()
+            .map(|t| index_key(&Value::Timestamp(t))),
         other => Some(index_key(other)),
     };
     match (key.as_mut(), part) {

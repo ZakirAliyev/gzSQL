@@ -28,9 +28,14 @@ const MAX_WAIT: Duration = Duration::from_secs(10);
 /// Each connection is a thread.
 pub const MAX_CONNECTIONS: usize = 100;
 
+/// Expressions are worked on recursively, so deeply nested ones need a large
+/// stack. Only the part that is used takes memory.
+pub const STACK_SIZE: usize = 32 << 20;
+
 pub type ConnectionId = u32;
 
-/// Runs until the program is stopped. There are no passwords, so the listener
+/// Runs until the program is stopped, on the thread that calls it (see
+/// `STACK_SIZE`). There are no passwords, so the listener
 /// must only accept connections from this computer.
 pub fn serve(db: Database, listener: TcpListener) -> Result<()> {
     if !listener.local_addr()?.ip().is_loopback() {
@@ -76,7 +81,8 @@ fn accept(listener: &TcpListener, jobs: &Sender<Job>, shared: &Arc<Shared>) {
             shared: shared.clone(),
         };
         // If no thread can be started, `link` is dropped, which cleans up.
-        let _ = thread::Builder::new().spawn(move || connection::run(stream, &link));
+        let builder = thread::Builder::new().stack_size(STACK_SIZE);
+        let _ = builder.spawn(move || connection::run(stream, &link));
     }
 }
 

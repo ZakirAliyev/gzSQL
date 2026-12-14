@@ -12,6 +12,8 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use crate::ast::Statement;
+use crate::datetime::{self, MICROS_PER_DAY};
+use crate::decimal::Decimal;
 use crate::describe::Description;
 use crate::engine::Output;
 use crate::error::{Error, Result};
@@ -441,9 +443,10 @@ impl<'a> Connection<'a> {
                 m.extend([0; 6]); // which table and column it is: not told
                 m.extend(type_id(*data_type).to_be_bytes());
                 let size: i16 = match data_type {
-                    DataType::Int | DataType::Float => 8,
+                    DataType::Int | DataType::Float | DataType::Timestamp => 8,
+                    DataType::Date => 4,
                     DataType::Bool => 1,
-                    DataType::Text => -1,
+                    DataType::Text | DataType::Decimal | DataType::Blob | DataType::Json => -1,
                 };
                 m.extend(size.to_be_bytes());
                 m.extend((-1_i32).to_be_bytes());
@@ -466,6 +469,16 @@ impl<'a> Connection<'a> {
                     Value::Int(n) if *binary => m.extend(n.to_be_bytes()),
                     Value::Float(n) if *binary => m.extend(n.to_be_bytes()),
                     Value::Bool(b) if *binary => m.push(u8::from(*b)),
+                    Value::Decimal(n) if *binary => put_numeric(m, *n),
+                    Value::Date(days) if *binary => {
+                        let days = i64::from(*days) - DAYS_TO_2000;
+                        m.extend((days as i32).to_be_bytes()); // dates are far from the limit
+                    }
+                    Value::Timestamp(micros) if *binary => {
+                        let micros = micros - DAYS_TO_2000 * MICROS_PER_DAY;
+                        m.extend(micros.to_be_bytes());
+                    }
+                    Value::Blob(bytes) if *binary => m.extend(bytes),
                     Value::Bool(b) => m.push(if *b { b't' } else { b'f' }),
                     Value::Text(s) => m.extend(s.as_bytes()),
                     other => m.extend(other.to_string().as_bytes()),
@@ -591,33 +604,35 @@ fn type_id(data_type: DataType) -> u32 {
         DataType::Int => 20,
         DataType::Text => 25,
         DataType::Float => 701,
+        DataType::Decimal => 1700,
+        DataType::Date => 1082,
+        DataType::Timestamp => 1114,
+        DataType::Blob => 17,
+        DataType::Json => 114,
     }
 }
 
 /// Our type for a parameter that the client declared. Types that we do not
-/// have, such as dates, are kept as text.
+/// have, such as a time without a date, are kept as text.
 fn type_of_id(id: u32) -> Option<DataType> {
     match id {
         0 | UNKNOWN_ID => None,
         16 => Some(DataType::Bool),
         20 | 21 | 23 => Some(DataType::Int),
-        700 | 701 | 1700 => Some(DataType::Float),
+        700 | 701 => Some(DataType::Float),
+        1700 => Some(DataType::Decimal),
+        1082 => Some(DataType::Date),
+        // The second one has a time zone.
+        1114 | 1184 => Some(DataType::Timestamp),
+        17 => Some(DataType::Blob),
+        114 | 3802 => Some(DataType::Json),
         _ => Some(DataType::Text),
     }
 }
 
 fn from_text(bytes: &[u8], data_type: Option<DataType>) -> Option<Value> {
     let text = std::str::from_utf8(bytes).ok()?;
-    match data_type.unwrap_or(DataType::Text) {
-        DataType::Text => Some(Value::Text(text.into())),
-        DataType::Int => text.trim().parse().ok().map(Value::Int),
-        DataType::Float => finite(text.trim().parse().ok()?),
-        DataType::Bool => match text.trim().to_lowercase().as_str() {
-            "t" | "true" | "1" | "on" | "yes" => Some(Value::Bool(true)),
-            "f" | "false" | "0" | "off" | "no" => Some(Value::Bool(false)),
-            _ => None,
-        },
-    }
+    Value::parse(text, data_type.unwrap_or(DataType::Text))
 }
 
 fn from_binary(bytes: &[u8], declared: u32, data_type: Option<DataType>) -> Option<Value> {
@@ -637,10 +652,88 @@ fn from_binary(bytes: &[u8], declared: u32, data_type: Option<DataType>) -> Opti
         )),
         700 => finite(f32::from_be_bytes(bytes.try_into().ok()?).into()),
         701 => finite(f64::from_be_bytes(bytes.try_into().ok()?)),
+        1082 => {
+            let days = i32::from_be_bytes(bytes.try_into().ok()?);
+            datetime::valid_date(i64::from(days) + DAYS_TO_2000).map(Value::Date)
+        }
+        1114 | 1184 => {
+            let micros = i64::from_be_bytes(bytes.try_into().ok()?);
+            let micros = micros.checked_add(DAYS_TO_2000 * MICROS_PER_DAY)?;
+            datetime::valid_timestamp(micros).map(Value::Timestamp)
+        }
+        1700 => read_numeric(bytes).map(Value::Decimal),
+        17 => Some(Value::Blob(bytes.into())),
+        114 => from_text(bytes, Some(DataType::Json)),
+        // This kind of JSON begins with the number of its version.
+        3802 if bytes.first() == Some(&1) => from_text(&bytes[1..], Some(DataType::Json)),
         // text, varchar, char, name
         25 | 1043 | 1042 | 19 => from_text(bytes, Some(DataType::Text)),
         _ => None, // we do not know this encoding
     }
+}
+
+/// PostgreSQL counts days and microseconds from 2000-01-01.
+const DAYS_TO_2000: i64 = 10_957;
+
+// The binary form of a DECIMAL has groups of four digits:
+// number of groups | power of 10000 of the first one | sign | digits after the
+// point | the groups, all of 16 bits
+
+const NEGATIVE: u16 = 0x4000;
+
+fn put_numeric(out: &mut Vec<u8>, n: Decimal) {
+    let text = n.abs().to_string();
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    let whole = format!("{}{whole}", "0".repeat(whole.len().wrapping_neg() % 4));
+    let fraction = format!(
+        "{fraction}{}",
+        "0".repeat(fraction.len().wrapping_neg() % 4)
+    );
+    let digits = format!("{whole}{fraction}");
+    let groups: Vec<u16> = digits
+        .as_bytes()
+        .chunks(4)
+        .map(|group| {
+            group
+                .iter()
+                .fold(0, |sum, b| sum * 10 + u16::from(b - b'0'))
+        })
+        .collect();
+    out.extend((groups.len() as u16).to_be_bytes()); // at most 20
+    out.extend((whole.len() as u16 / 4 - 1).to_be_bytes());
+    let sign = if n.units() < 0 { NEGATIVE } else { 0 };
+    out.extend(sign.to_be_bytes());
+    out.extend(u16::from(n.scale()).to_be_bytes());
+    for group in groups {
+        out.extend(group.to_be_bytes());
+    }
+}
+
+fn read_numeric(bytes: &[u8]) -> Option<Decimal> {
+    let mut reader = Reader { rest: bytes };
+    let mut next = || reader.u16().ok();
+    let (count, weight, sign, scale) = (next()?, next()? as i16, next()?, next()?);
+    let sign = match sign {
+        0 => "",
+        NEGATIVE => "-",
+        _ => return None, // NaN or infinity
+    };
+    let mut digits = String::new();
+    for _ in 0..count {
+        digits.push_str(&format!("{:04}", next().filter(|group| *group < 10_000)?));
+    }
+    // The point comes after the group with power 0.
+    let exponent = (i32::from(weight) + 1 - i32::from(count)) * 4;
+    let digits = digits.trim_start_matches('0');
+    // Zeros at the end only fill the last group.
+    let kept = digits.trim_end_matches('0');
+    let exponent = exponent + (digits.len() - kept.len()) as i32;
+    if kept.is_empty() {
+        return Decimal::new(0, u8::try_from(scale).ok()?);
+    }
+    let n = Decimal::parse(&format!("{sign}{kept}e{exponent}"))?;
+    n.rescale(u8::try_from(scale).ok()?.max(n.scale()))
+        .or(Some(n))
 }
 
 /// The database has no infinity and no NaN.
@@ -751,5 +844,44 @@ impl<'a> Reader<'a> {
     fn formats(&mut self) -> io::Result<Vec<u16>> {
         let count = self.u16()?;
         (0..count).map(|_| self.u16()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimals_survive_the_binary_form() {
+        for text in [
+            "0",
+            "0.00",
+            "1",
+            "-1.5",
+            "10000",
+            "9999.9999",
+            "0.0001",
+            "0.00001",
+            "-120000000",
+            "12345678.90120",
+            "99999999999999999999999999999999999999",
+            "0.00000000000000000000000000000000000001",
+        ] {
+            let mut bytes = Vec::new();
+            put_numeric(&mut bytes, Decimal::parse(text).unwrap());
+            assert_eq!(read_numeric(&bytes).unwrap().to_string(), text);
+        }
+        // PostgreSQL leaves out groups of zeros at the end: 20000 and 0.
+        assert_eq!(
+            read_numeric(&[0, 1, 0, 1, 0, 0, 0, 0, 0, 2])
+                .unwrap()
+                .to_string(),
+            "20000"
+        );
+        assert_eq!(read_numeric(&[0; 8]).unwrap().to_string(), "0");
+        let nan = [0, 0, 0, 0, 0xC0, 0, 0, 0];
+        for bad in [&nan[..], &[0, 1], &[0, 1, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF]] {
+            assert!(read_numeric(bad).is_none());
+        }
     }
 }

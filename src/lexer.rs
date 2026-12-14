@@ -20,6 +20,15 @@ pub enum Token {
     Plus,
     Minus,
     Slash,
+    Percent,
+    /// `||`
+    Join,
+    /// `::`
+    Cast,
+    /// `->`
+    Arrow,
+    /// `->>`
+    TextArrow,
     Semicolon,
     Eq,
     NotEq,
@@ -50,6 +59,11 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
                 }
                 continue;
             }
+            ('-', Some('>')) if chars.get(i + 2) == Some(&'>') => (Token::TextArrow, 3),
+            ('-', Some('>')) => (Token::Arrow, 2),
+            ('|', Some('|')) => (Token::Join, 2),
+            (':', Some(':')) => (Token::Cast, 2),
+            ('%', _) => (Token::Percent, 1),
             ('<', Some('=')) => (Token::LtEq, 2),
             ('<', Some('>')) | ('!', Some('=')) => (Token::NotEq, 2),
             ('>', Some('=')) => (Token::GtEq, 2),

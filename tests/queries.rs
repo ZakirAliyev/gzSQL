@@ -1,35 +1,13 @@
 //! Joins, sorting, limits and the planner.
 
-use std::io;
+mod common;
 
-use gzsql::disk::Disk;
 use gzsql::engine::{Database, Output, View};
 use gzsql::error::Error;
 use gzsql::parser::parse;
 use gzsql::value::Value;
 
-#[derive(Default)]
-struct MemoryDisk(Vec<u8>);
-
-impl Disk for MemoryDisk {
-    fn len(&self) -> io::Result<u64> {
-        Ok(self.0.len() as u64)
-    }
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let at = offset as usize;
-        buf.copy_from_slice(&self.0[at..at + buf.len()]);
-        Ok(())
-    }
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-        let at = offset as usize;
-        self.0.resize(self.0.len().max(at + data.len()), 0);
-        self.0[at..at + data.len()].copy_from_slice(data);
-        Ok(())
-    }
-    fn sync(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
+use common::MemoryDisk;
 
 fn database(statements: &[&str]) -> Database {
     let mut db = Database::with_disk(Box::new(MemoryDisk::default()), 1000).unwrap();
@@ -650,6 +628,8 @@ fn matches_lists_ranges_and_patterns() {
 fn case_chooses_a_value() {
     let mut db = shop();
     let sql = "SELECT CASE name WHEN 'Aysel' THEN 1 WHEN 'Orxan' THEN 2.5 END FROM users";
+    assert_eq!(query(&mut db, sql), ["1", "2.5", "NULL"]);
+    let sql = "SELECT CASE name WHEN 'Aysel' THEN 1 WHEN 'Orxan' THEN 25e-1 END FROM users";
     assert_eq!(query(&mut db, sql), ["1.0", "2.5", "NULL"]);
     // Only the chosen result is worked out.
     let sql = "SELECT CASE WHEN id = 1 THEN 0 ELSE 6 / (id - 1) END AS n FROM users ORDER BY n";

@@ -1,9 +1,10 @@
 //! Turns rows, index keys and table descriptions into bytes and back.
 
-use crate::ast::{Column, IndexKind};
+use crate::ast::{Column, Default, IndexKind};
+use crate::decimal::Decimal;
 use crate::engine::{Index, Table};
 use crate::error::{Error, Result};
-use crate::value::{DataType, Value};
+use crate::value::{DataType, DecimalSize, Value};
 
 /// Longer text is cut in index keys; the query re-checks the full row anyway.
 const INDEXED_TEXT: usize = 256;
@@ -24,7 +25,9 @@ pub fn index_key(value: &Value) -> Vec<u8> {
     match value {
         Value::Null => return NULL_KEY.to_vec(),
         // Flipping the sign bit puts negative numbers before positive ones.
-        Value::Int(n) => key.extend((n ^ i64::MIN).to_be_bytes()),
+        Value::Int(n) | Value::Timestamp(n) => key.extend((n ^ i64::MIN).to_be_bytes()),
+        Value::Date(days) => key.extend((days ^ i32::MIN).to_be_bytes()),
+        Value::Decimal(n) => put_key_decimal(&mut key, *n),
         Value::Float(n) => {
             // `+ 0.0` turns -0.0 into 0.0, because the two are equal in SQL.
             let bits = (n + 0.0).to_bits();
@@ -33,10 +36,14 @@ pub fn index_key(value: &Value) -> Vec<u8> {
             let ordered = if negative { !bits } else { bits ^ 1 << 63 };
             key.extend(ordered.to_be_bytes());
         }
-        Value::Text(s) => {
+        Value::Text(s) | Value::Json(s) => {
             // Ends with 0 0, and a real 0 becomes 0 255, so a text always sorts
             // before a longer text that begins with it.
-            put_key_text(&mut key, s);
+            put_key_bytes(&mut key, s.as_bytes());
+            key.extend([0, 0]);
+        }
+        Value::Blob(bytes) => {
+            put_key_bytes(&mut key, bytes);
             key.extend([0, 0]);
         }
         Value::Bool(b) => key.push(u8::from(*b)),
@@ -44,10 +51,28 @@ pub fn index_key(value: &Value) -> Vec<u8> {
     key
 }
 
-fn put_key_text(key: &mut Vec<u8>, s: &str) {
-    for byte in s.bytes().take(INDEXED_TEXT) {
-        key.push(byte);
-        if byte == 0 {
+/// The sign, then where the point is, then the digits without the zeros at
+/// either end. All of it is turned around for negative numbers.
+fn put_key_decimal(key: &mut Vec<u8>, n: Decimal) {
+    if n.is_zero() {
+        key.push(1);
+        return;
+    }
+    let digits = n.units().unsigned_abs().to_string();
+    let point = digits.len() as i32 - i32::from(n.scale()); // from -37 to 38
+    let negative = n.units() < 0;
+    key.push(if negative { 0 } else { 2 });
+    let digits = digits.trim_end_matches('0').bytes().map(|b| b - b'0' + 1);
+    let bytes = std::iter::once((point + 100) as u8)
+        .chain(digits)
+        .chain([0]);
+    key.extend(bytes.map(|b| if negative { !b } else { b }));
+}
+
+fn put_key_bytes(key: &mut Vec<u8>, bytes: &[u8]) {
+    for byte in bytes.iter().take(INDEXED_TEXT) {
+        key.push(*byte);
+        if *byte == 0 {
             key.push(255);
         }
     }
@@ -56,7 +81,7 @@ fn put_key_text(key: &mut Vec<u8>, s: &str) {
 /// The keys of all texts that begin with `prefix` lie between these two.
 pub fn prefix_keys(prefix: &str) -> (Vec<u8>, Vec<u8>) {
     let mut lower = MIN_KEY.to_vec();
-    put_key_text(&mut lower, prefix);
+    put_key_bytes(&mut lower, prefix.as_bytes());
     let mut upper = lower.clone();
     upper.push(255); // no text contains this byte
     (lower, upper)
@@ -110,6 +135,27 @@ pub fn put_value(out: &mut Vec<u8>, value: &Value) {
             put_text(out, s);
         }
         Value::Bool(b) => out.extend([4, u8::from(*b)]),
+        Value::Decimal(n) => {
+            out.extend([5, n.scale()]);
+            out.extend(n.units().to_le_bytes());
+        }
+        Value::Date(days) => {
+            out.push(6);
+            out.extend(days.to_le_bytes());
+        }
+        Value::Timestamp(micros) => {
+            out.push(7);
+            out.extend(micros.to_le_bytes());
+        }
+        Value::Blob(bytes) => {
+            out.push(8);
+            put_len(out, bytes.len());
+            out.extend(bytes);
+        }
+        Value::Json(s) => {
+            out.push(9);
+            put_text(out, s);
+        }
     }
 }
 
@@ -135,6 +181,11 @@ pub fn encode_table(name: &str, table: &Table) -> Vec<u8> {
             DataType::Float => 2,
             DataType::Text => 3,
             DataType::Bool => 4,
+            DataType::Decimal => 5,
+            DataType::Date => 6,
+            DataType::Timestamp => 7,
+            DataType::Blob => 8,
+            DataType::Json => 9,
         });
         out.push(u8::from(column.not_null));
     }
@@ -147,7 +198,13 @@ pub fn encode_table(name: &str, table: &Table) -> Vec<u8> {
     // Everything below was added in version 0.7.
     for column in &table.columns {
         out.push(u8::from(column.serial));
-        put_value(&mut out, &column.default);
+        put_value(
+            &mut out,
+            match &column.default {
+                Default::Value(value) => value,
+                Default::Now => &Value::Null,
+            },
+        );
     }
     for index in &table.indexes {
         out.push(match index.kind {
@@ -157,6 +214,12 @@ pub fn encode_table(name: &str, table: &Table) -> Vec<u8> {
         });
     }
     out.extend(table.last_serial.to_le_bytes());
+    // And this in version 0.8.
+    for column in &table.columns {
+        out.push(u8::from(column.default == Default::Now));
+        let size = column.size.map_or([0, 0], |s| [s.precision, s.scale]);
+        out.extend(size);
+    }
     out
 }
 
@@ -173,10 +236,16 @@ pub fn decode_table(id: u64, bytes: &[u8]) -> Result<(String, Table)> {
                 2 => DataType::Float,
                 3 => DataType::Text,
                 4 => DataType::Bool,
+                5 => DataType::Decimal,
+                6 => DataType::Date,
+                7 => DataType::Timestamp,
+                8 => DataType::Blob,
+                9 => DataType::Json,
                 _ => return Err(bad_record()),
             },
+            size: None,
             not_null: r.byte()? != 0,
-            default: Value::Null,
+            default: Default::Value(Value::Null),
             serial: false,
         })
     })?;
@@ -193,7 +262,7 @@ pub fn decode_table(id: u64, bytes: &[u8]) -> Result<(String, Table)> {
     if !r.rest.is_empty() {
         for column in &mut columns {
             column.serial = r.byte()? != 0;
-            column.default = r.value()?;
+            column.default = Default::Value(r.value()?);
         }
         for index in &mut indexes {
             index.kind = match r.byte()? {
@@ -204,6 +273,15 @@ pub fn decode_table(id: u64, bytes: &[u8]) -> Result<(String, Table)> {
             };
         }
         last_serial = i64::from_le_bytes(r.array()?);
+    }
+    if !r.rest.is_empty() {
+        for column in &mut columns {
+            if r.byte()? != 0 {
+                column.default = Default::Now;
+            }
+            let [precision, scale] = r.array()?;
+            column.size = DecimalSize::new(precision.into(), scale.into()); // 0 is none
+        }
     }
     r.finish()?;
     if indexes.iter().any(|i| i.column >= columns.len()) {
@@ -278,6 +356,18 @@ impl<'a> Reader<'a> {
             2 => Value::Float(f64::from_le_bytes(self.array()?)),
             3 => Value::Text(self.text()?),
             4 => Value::Bool(self.byte()? != 0),
+            5 => {
+                let scale = self.byte()?;
+                let units = i128::from_le_bytes(self.array()?);
+                Value::Decimal(Decimal::new(units, scale).ok_or_else(bad_record)?)
+            }
+            6 => Value::Date(i32::from_le_bytes(self.array()?)),
+            7 => Value::Timestamp(i64::from_le_bytes(self.array()?)),
+            8 => {
+                let len = self.u32()? as usize;
+                Value::Blob(self.take(len)?.to_vec())
+            }
+            9 => Value::Json(self.text()?),
             _ => return Err(bad_record()),
         })
     }
@@ -303,8 +393,44 @@ mod tests {
             Value::Float(-0.5),
             Value::Text("Gəncə\n".into()),
             Value::Bool(true),
+            Value::Decimal(Decimal::parse("-12.50").unwrap()),
+            Value::Date(-5),
+            Value::Timestamp(i64::MIN),
+            Value::Blob(vec![0, 255]),
+            Value::Json("{}".into()),
         ];
         assert_eq!(decode_row(&encode_row(&row), row.len()).unwrap(), row);
+    }
+
+    #[test]
+    fn a_table_survives_encoding() {
+        let column = |default, serial, size| Column {
+            name: "a".into(),
+            data_type: DataType::Decimal,
+            size,
+            not_null: serial,
+            default,
+            serial,
+        };
+        let table = Table {
+            id: 7,
+            columns: vec![
+                column(Default::Now, false, DecimalSize::new(10, 2)),
+                column(Default::Value(Value::Int(5)), true, None),
+            ],
+            indexes: vec![Index {
+                name: "i".into(),
+                column: 1,
+                kind: IndexKind::Primary,
+                root: 3,
+            }],
+            root: 9,
+            next_row: 10,
+            last_serial: 11,
+        };
+        let (name, decoded) = decode_table(7, &encode_table("t", &table)).unwrap();
+        assert_eq!(name, "t");
+        assert_eq!(format!("{decoded:?}"), format!("{table:?}"));
     }
 
     #[test]
@@ -335,6 +461,27 @@ mod tests {
                 text("ə"),
             ],
             vec![Value::Bool(false), Value::Bool(true)],
+            [
+                "-1e37", "-101", "-100.5", "-100", "-99", "-1.01", "-1", "-0.5", "-0.05", "0",
+                "1e-38", "0.05", "0.5", "0.51", "1", "1.01", "9", "10", "99.5", "100", "1e37",
+            ]
+            .map(|n| Value::Decimal(Decimal::parse(n).unwrap()))
+            .to_vec(),
+            vec![
+                Value::Date(-400),
+                Value::Date(-1),
+                Value::Date(0),
+                Value::Date(70_000),
+            ],
+            vec![Value::Timestamp(-1), Value::Timestamp(0)],
+            vec![
+                Value::Blob(vec![]),
+                Value::Blob(vec![0]),
+                Value::Blob(vec![0, 255]),
+                Value::Blob(vec![1]),
+                Value::Blob(vec![255]),
+                Value::Blob(vec![255, 255]),
+            ],
         ];
         for values in sorted {
             let keys: Vec<_> = values.iter().map(index_key).collect();
@@ -343,6 +490,8 @@ mod tests {
             assert!(&keys[keys.len() - 1][..] < MAX_KEY);
         }
         assert_eq!(index_key(&float(-0.0)), index_key(&float(0.0)));
+        let decimal = |n| index_key(&Value::Decimal(Decimal::parse(n).unwrap()));
+        assert_eq!(decimal("-1.50"), decimal("-1.5"));
     }
 
     #[test]

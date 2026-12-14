@@ -17,13 +17,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::ast::{
-    Column, ColumnDef, Expr, IndexKind, Select, SelectList, Statement, TableChange, TableName,
+    Column, ColumnDef, Default, DefaultDef, Expr, IndexKind, Select, SelectList, Statement,
+    TableChange, TableName,
 };
 use crate::btree::{self, Cursor};
 use crate::codec::{
     NULL_KEY, decode_id, decode_row, decode_table, encode_row, encode_table, entry_key,
     entry_value, index_key, is_exact,
 };
+use crate::datetime;
 use crate::describe::{self, Description, find_alias, output_name};
 use crate::disk::{Disk, FileDisk};
 use crate::error::{Error, Result};
@@ -276,12 +278,21 @@ impl Database {
         let mut column = Column {
             name: definition.name,
             data_type: definition.data_type,
+            size: definition.size,
             not_null: definition.not_null,
-            default: Value::Null,
+            default: Default::Value(Value::Null),
             serial: definition.serial,
         };
-        if let Some(default) = definition.default {
-            column.default = convert(bind(&default, &[])?.0.eval(&[])?, &column)?;
+        match definition.default {
+            None => {}
+            Some(DefaultDef::Now) => {
+                check_type(Some(DataType::Timestamp), &column)?;
+                column.default = Default::Now;
+            }
+            Some(DefaultDef::Expr(default)) => {
+                let value = bind(&default, &[])?.0.eval(&[])?;
+                column.default = Default::Value(convert(value, &column)?);
+            }
         }
         if column.serial && table.columns.iter().any(|c| c.serial) {
             return Err(Error::Query("a table can have one SERIAL column".into()));
@@ -456,12 +467,7 @@ impl Database {
             None => None,
             Some(list) => {
                 let scope = scope_of(table_name, &table);
-                let aggregates = None;
-                let mut binder = Binder {
-                    scope: &scope,
-                    aggregates,
-                };
-                Some(bind_output(list, &mut binder)?)
+                Some(bind_output(list, &mut Binder::new(&scope))?)
             }
         };
 
@@ -612,10 +618,8 @@ impl Database {
         }
 
         // From here on aggregates are allowed.
-        let mut binder = Binder {
-            scope: &scope,
-            aggregates: Some(Vec::new()),
-        };
+        let mut binder = Binder::new(&scope);
+        binder.aggregates = Some(Vec::new());
         let (names, mut output) = bind_output(&select.columns, &mut binder)?;
         let mut having = match &select.having {
             Some(having) => Some(binder.bind_bool(having)?),
@@ -829,7 +833,10 @@ impl Table {
                 })?;
                 Ok(Value::Int(self.last_serial))
             }
-            None => Ok(column.default.clone()),
+            None => match &column.default {
+                Default::Value(value) => Ok(value.clone()),
+                Default::Now => convert(Value::Timestamp(datetime::now()), column),
+            },
             Some(value) => {
                 self.note_serial(i, &value);
                 Ok(value)
@@ -1162,23 +1169,25 @@ fn check_not_null(row: &[Value], columns: &[Column]) -> Result<()> {
     Ok(())
 }
 
+/// Makes a value ready to be stored in a column.
 fn convert(value: Value, column: &Column) -> Result<Value> {
     check_type(value.data_type(), column)?;
-    Ok(match (value, column.data_type) {
-        (Value::Int(n), DataType::Float) => Value::Float(n as f64),
-        (value, _) => value,
-    })
+    let about = |e| match e {
+        Error::Query(m) => Error::Query(format!("column \"{}\": {m}", column.name)),
+        other => other,
+    };
+    value.cast(column.data_type, column.size).map_err(about)
 }
 
-/// Types must match, except that an INT may go into a FLOAT column.
+/// Whether a column accepts the type without CAST.
 fn check_type(actual: Option<DataType>, column: &Column) -> Result<()> {
-    match (actual, column.data_type) {
-        (None, _) | (Some(DataType::Int), DataType::Float) => Ok(()),
-        (Some(actual), expected) if actual == expected => Ok(()),
-        (Some(actual), expected) => Err(Error::Query(format!(
+    let expected = column.data_type;
+    match actual {
+        Some(actual) if !actual.fits_into(expected) => Err(Error::Query(format!(
             "column \"{}\" is {expected}, got {actual}",
             column.name
         ))),
+        _ => Ok(()),
     }
 }
 
