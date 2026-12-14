@@ -1,0 +1,4 @@
+/target
+
+# Databases made while trying things out
+*.db

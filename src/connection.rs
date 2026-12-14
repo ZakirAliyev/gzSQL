@@ -1,0 +1,739 @@
+//! Talks to one client in version 3 of the PostgreSQL protocol, so that `psql`
+//! and the usual PostgreSQL libraries can connect.
+//!
+//! A message is a letter, a length (i32, counting itself), and the content. All
+//! numbers are big-endian. See "Frontend/Backend Protocol" in the PostgreSQL
+//! manual. A client sends either a simple query ('Q': text in, rows out) or, to
+//! pass parameters, a series: Parse, Bind, Describe, Execute, Sync.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+use crate::ast::Statement;
+use crate::describe::Description;
+use crate::engine::Output;
+use crate::error::{Error, Result};
+use crate::lexer::split_statements;
+use crate::parser::{parse, parse_with};
+use crate::server::{Finished, Link};
+use crate::value::{DataType, Value};
+
+const PROTOCOL_3: u32 = 3 << 16;
+const CANCEL: u32 = 80_877_102;
+const SSL: u32 = 80_877_103;
+const GSS: u32 = 80_877_104;
+
+/// Limits on what a client can make the server keep in memory.
+const MAX_STARTUP: usize = 10_000;
+const MAX_MESSAGE: usize = 256 << 20;
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub fn run(stream: TcpStream, link: &Link) {
+    // An error here means that the client is gone or does not speak the
+    // protocol. Either way there is nobody to tell.
+    let _ = Connection::start(stream, link).and_then(|c| c.map_or(Ok(()), |mut c| c.serve()));
+}
+
+/// Tells a client that there are too many connections.
+pub fn refuse(mut stream: TcpStream) {
+    let mut out = Vec::new();
+    error_message(&mut out, "FATAL", "53300", "too many connections");
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.write_all(&out);
+}
+
+struct Connection<'a> {
+    link: &'a Link,
+    input: BufReader<TcpStream>,
+    output: BufWriter<TcpStream>,
+    in_transaction: bool,
+    statements: HashMap<String, Prepared>,
+    portals: HashMap<String, Portal>,
+}
+
+/// A statement from Parse, waiting for its parameters.
+struct Prepared {
+    sql: String,
+    /// Type numbers given by the client; 0 where it left the choice to us.
+    declared: Vec<u32>,
+    description: Description,
+}
+
+/// A statement with its parameters, from Bind.
+struct Portal {
+    /// `None` if it is empty or was already run.
+    statement: Option<Statement>,
+    is_empty: bool,
+    columns: Option<Vec<(String, DataType)>>,
+    /// For each column, whether the client wants it in binary.
+    binary: Vec<bool>,
+    /// Rows that the client has not asked for yet.
+    rows: VecDeque<Vec<Value>>,
+    tag: String,
+}
+
+impl<'a> Connection<'a> {
+    /// Greets the client. `None` if it only came to cancel a statement.
+    fn start(stream: TcpStream, link: &'a Link) -> io::Result<Option<Connection<'a>>> {
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(STARTUP_TIMEOUT))?;
+        let mut input = BufReader::new(stream.try_clone()?);
+        let mut output = BufWriter::new(stream.try_clone()?);
+
+        let version = loop {
+            let content = read_content(&mut input, MAX_STARTUP)?;
+            let mut content = Reader { rest: &content };
+            match content.u32()? {
+                // No encryption; the client goes on without it.
+                SSL | GSS => {
+                    output.write_all(b"N")?;
+                    output.flush()?;
+                }
+                CANCEL => {
+                    link.cancel(content.u32()?, content.u32()?);
+                    return Ok(None);
+                }
+                // The rest names the user and the database. There is only one
+                // database, and no passwords.
+                version if version >> 16 == 3 => break version,
+                _ => return Err(bad_message()),
+            }
+        };
+        stream.set_read_timeout(None)?;
+
+        let mut out = Vec::new();
+        if version > PROTOCOL_3 {
+            // The client knows a newer 3.x: ask it to use 3.0.
+            message(&mut out, b'v', |m| {
+                m.extend(PROTOCOL_3.to_be_bytes());
+                m.extend(0_u32.to_be_bytes());
+            });
+        }
+        message(&mut out, b'R', |m| m.extend(0_u32.to_be_bytes())); // welcome
+        for (name, value) in [
+            ("server_version", "16.0"), // libraries only look at the number
+            ("server_encoding", "UTF8"),
+            ("client_encoding", "UTF8"),
+            ("DateStyle", "ISO, MDY"),
+            ("TimeZone", "UTC"),
+            ("integer_datetimes", "on"),
+            ("standard_conforming_strings", "on"),
+        ] {
+            message(&mut out, b'S', |m| {
+                put_text(m, name);
+                put_text(m, value);
+            });
+        }
+        message(&mut out, b'K', |m| {
+            m.extend(link.id.to_be_bytes());
+            m.extend(link.secret.to_be_bytes());
+        });
+        output.write_all(&out)?;
+
+        let mut connection = Connection {
+            link,
+            input,
+            output,
+            in_transaction: false,
+            statements: HashMap::new(),
+            portals: HashMap::new(),
+        };
+        connection.ready()?;
+        Ok(Some(connection))
+    }
+
+    fn serve(&mut self) -> io::Result<()> {
+        // After an error in a series of messages, the rest is skipped.
+        let mut skip_to_sync = false;
+        loop {
+            let mut kind = [0];
+            if self.input.read(&mut kind)? == 0 {
+                return Ok(());
+            }
+            let content = read_content(&mut self.input, MAX_MESSAGE)?;
+            let mut content = Reader { rest: &content };
+            let result = match kind[0] {
+                b'X' => return Ok(()),
+                b'S' => {
+                    skip_to_sync = false;
+                    self.ready()?;
+                    continue;
+                }
+                b'H' => {
+                    self.output.flush()?;
+                    continue;
+                }
+                _ if skip_to_sync => continue,
+                b'Q' => {
+                    let result = self.simple_query(&mut content);
+                    if let Err(Failure::Statement(e)) = &result {
+                        self.error(e)?;
+                    }
+                    if let Err(Failure::Connection(e)) = result {
+                        return Err(e);
+                    }
+                    self.ready()?;
+                    continue;
+                }
+                b'P' => self.parse(&mut content),
+                b'B' => self.bind(&mut content),
+                b'D' => self.describe(&mut content),
+                b'E' => self.execute(&mut content),
+                b'C' => self.close(&mut content),
+                _ => Err(Error::Query("this kind of message is not supported".into()).into()),
+            };
+            match result {
+                Ok(()) => {}
+                Err(Failure::Statement(e)) => {
+                    self.error(&e)?;
+                    skip_to_sync = true;
+                }
+                Err(Failure::Connection(e)) => return Err(e),
+            }
+        }
+    }
+
+    // ---- simple query ----
+
+    /// Runs one or more statements. Several in one message are one
+    /// transaction, unless they manage transactions themselves.
+    fn simple_query(&mut self, content: &mut Reader) -> Done {
+        let sql = content.text()?;
+        let (parts, rest) = split_statements(sql);
+        let mut statements = Vec::new();
+        for part in parts.into_iter().chain([rest]) {
+            statements.extend(parse(part)?);
+        }
+        if statements.is_empty() {
+            return self.send(b'I', |_| {});
+        }
+
+        let manages_itself = statements.iter().any(|s| {
+            matches!(
+                s,
+                Statement::Begin | Statement::Commit | Statement::Rollback
+            )
+        });
+        let together = statements.len() > 1 && !self.in_transaction && !manages_itself;
+        if together {
+            self.run(Statement::Begin)?;
+        }
+        for statement in statements {
+            let is_explain = matches!(statement, Statement::Explain(_));
+            if let Err(e) = self.run_and_send(statement, is_explain) {
+                if together {
+                    self.run(Statement::Rollback)?;
+                }
+                return Err(e);
+            }
+        }
+        if together {
+            self.run(Statement::Commit)?;
+        }
+        Ok(())
+    }
+
+    fn run_and_send(&mut self, statement: Statement, is_explain: bool) -> Done {
+        let (output, columns) = self.run(statement)?;
+        let tag = tag(&output, is_explain);
+        if let (Output::Rows { rows, .. }, Some(columns)) = (output, columns) {
+            let binary = vec![false; columns.len()];
+            self.send_columns(&columns, &binary)?;
+            for row in rows {
+                self.send_row(&row, &binary)?;
+            }
+        }
+        self.send(b'C', |m| put_text(m, &tag))
+    }
+
+    fn run(&mut self, statement: Statement) -> Result<(Output, Columns)> {
+        let Finished {
+            result,
+            columns,
+            in_transaction,
+        } = self.link.execute(statement)?;
+        self.in_transaction = in_transaction;
+        Ok((result?, columns))
+    }
+
+    // ---- query with parameters ----
+
+    fn parse(&mut self, content: &mut Reader) -> Done {
+        let name = content.text()?.to_string();
+        let sql = content.text()?.to_string();
+        let count = content.u16()?;
+        let declared = (0..count)
+            .map(|_| content.u32())
+            .collect::<io::Result<Vec<_>>>()?;
+
+        let description = match parse_with(&sql, None)? {
+            Some(statement) => {
+                let types = declared.iter().map(|id| type_of_id(*id)).collect();
+                self.link.describe(statement, types)?
+            }
+            None => Description {
+                parameters: Vec::new(),
+                columns: None,
+            },
+        };
+        let prepared = Prepared {
+            sql,
+            declared,
+            description,
+        };
+        self.statements.insert(name, prepared);
+        self.send(b'1', |_| {})
+    }
+
+    fn bind(&mut self, content: &mut Reader) -> Done {
+        let portal_name = content.text()?.to_string();
+        let prepared = find(&self.statements, content.text()?, "prepared statement")?;
+        let formats = content.formats()?;
+        let count = usize::from(content.u16()?);
+        let wanted = &prepared.description.parameters;
+        if count != wanted.len() {
+            return Err(Error::Query(format!(
+                "the statement has {} parameters, got {count}",
+                wanted.len()
+            ))
+            .into());
+        }
+        let mut values = Vec::new();
+        for (i, data_type) in wanted.iter().enumerate() {
+            let length = content.u32()?;
+            if length == u32::MAX {
+                values.push(Value::Null); // written as -1
+                continue;
+            }
+            let bytes = content.take(length as usize)?;
+            let declared = prepared.declared.get(i).copied().unwrap_or(0);
+            let value = if format_of(&formats, i)? {
+                from_binary(bytes, declared, *data_type)
+            } else {
+                from_text(bytes, *data_type)
+            };
+            let value = value.ok_or_else(|| {
+                Error::Query(format!("the value of parameter ${} is not valid", i + 1))
+            })?;
+            values.push(value);
+        }
+
+        let formats = content.formats()?;
+        let columns = prepared.description.columns.clone();
+        let binary = (0..columns.as_ref().map_or(0, Vec::len))
+            .map(|i| format_of(&formats, i))
+            .collect::<io::Result<_>>()?;
+        let statement = parse_with(&prepared.sql, Some(&values))?;
+        let portal = Portal {
+            is_empty: statement.is_none(),
+            statement,
+            columns,
+            binary,
+            rows: VecDeque::new(),
+            tag: String::new(),
+        };
+        self.portals.insert(portal_name, portal);
+        self.send(b'2', |_| {})
+    }
+
+    fn describe(&mut self, content: &mut Reader) -> Done {
+        let kind = content.byte()?;
+        let name = content.text()?;
+        let (columns, binary) = if kind == b'S' {
+            let prepared = find(&self.statements, name, "prepared statement")?;
+            let declared = prepared.declared.iter().copied();
+            let types = prepared.description.parameters.iter();
+            let ids: Vec<u32> = types
+                .zip(declared.chain(std::iter::repeat(0)))
+                .map(|(data_type, declared)| match declared {
+                    0 | UNKNOWN_ID => type_id(data_type.unwrap_or(DataType::Text)),
+                    declared => declared,
+                })
+                .collect();
+            let columns = prepared.description.columns.clone();
+            self.send(b't', |m| {
+                m.extend((ids.len() as u16).to_be_bytes()); // counted in 16 bits on arrival
+                ids.iter().for_each(|id| m.extend(id.to_be_bytes()));
+            })?;
+            // The client has not chosen the formats yet.
+            let binary = vec![false; columns.as_ref().map_or(0, Vec::len)];
+            (columns, binary)
+        } else {
+            let portal = find(&self.portals, name, "portal")?;
+            (portal.columns.clone(), portal.binary.clone())
+        };
+        match columns {
+            Some(columns) => self.send_columns(&columns, &binary),
+            None => self.send(b'n', |_| {}),
+        }
+    }
+
+    fn execute(&mut self, content: &mut Reader) -> Done {
+        let name = content.text()?;
+        let max_rows = content.u32()? as usize;
+        let Some(mut portal) = self.portals.remove(name) else {
+            return Err(not_found("portal", name).into());
+        };
+        if portal.is_empty {
+            self.portals.insert(name.to_string(), portal);
+            return self.send(b'I', |_| {});
+        }
+        if let Some(statement) = portal.statement.take() {
+            let is_explain = matches!(statement, Statement::Explain(_));
+            let (output, _) = self.run(statement)?;
+            if !fits(&output, portal.columns.as_deref()) {
+                return Err(Error::Query(
+                    "the table changed since the statement was prepared; prepare it again".into(),
+                )
+                .into());
+            }
+            portal.tag = tag(&output, is_explain);
+            if let Output::Rows { rows, .. } = output {
+                portal.rows = rows.into();
+            }
+        }
+        // 0 means all.
+        let count = if max_rows == 0 { usize::MAX } else { max_rows };
+        for _ in 0..count {
+            let Some(row) = portal.rows.pop_front() else {
+                break;
+            };
+            self.send_row(&row, &portal.binary)?;
+        }
+        if portal.rows.is_empty() {
+            self.send(b'C', |m| put_text(m, &portal.tag))?;
+        } else {
+            self.send(b's', |_| {})?; // there is more
+        }
+        self.portals.insert(name.to_string(), portal);
+        Ok(())
+    }
+
+    fn close(&mut self, content: &mut Reader) -> Done {
+        let kind = content.byte()?;
+        let name = content.text()?;
+        if kind == b'S' {
+            self.statements.remove(name);
+        } else {
+            self.portals.remove(name);
+        }
+        self.send(b'3', |_| {})
+    }
+
+    // ---- sending ----
+
+    fn send(&mut self, kind: u8, content: impl FnOnce(&mut Vec<u8>)) -> Done {
+        let mut out = Vec::new();
+        message(&mut out, kind, content);
+        Ok(self.output.write_all(&out)?)
+    }
+
+    fn send_columns(&mut self, columns: &[(String, DataType)], binary: &[bool]) -> Done {
+        let Ok(count) = i16::try_from(columns.len()) else {
+            return Err(Error::Query("too many columns".into()).into());
+        };
+        self.send(b'T', |m| {
+            m.extend(count.to_be_bytes());
+            for ((name, data_type), binary) in columns.iter().zip(binary) {
+                put_text(m, name);
+                m.extend([0; 6]); // which table and column it is: not told
+                m.extend(type_id(*data_type).to_be_bytes());
+                let size: i16 = match data_type {
+                    DataType::Int | DataType::Float => 8,
+                    DataType::Bool => 1,
+                    DataType::Text => -1,
+                };
+                m.extend(size.to_be_bytes());
+                m.extend((-1_i32).to_be_bytes());
+                m.extend(u16::from(*binary).to_be_bytes());
+            }
+        })
+    }
+
+    fn send_row(&mut self, row: &[Value], binary: &[bool]) -> Done {
+        self.send(b'D', |m| {
+            m.extend((row.len() as u16).to_be_bytes()); // checked in `send_columns`
+            for (value, binary) in row.iter().zip(binary) {
+                if *value == Value::Null {
+                    m.extend((-1_i32).to_be_bytes());
+                    continue;
+                }
+                let start = m.len();
+                m.extend([0; 4]);
+                match value {
+                    Value::Int(n) if *binary => m.extend(n.to_be_bytes()),
+                    Value::Float(n) if *binary => m.extend(n.to_be_bytes()),
+                    Value::Bool(b) if *binary => m.push(u8::from(*b)),
+                    Value::Bool(b) => m.push(if *b { b't' } else { b'f' }),
+                    Value::Text(s) => m.extend(s.as_bytes()),
+                    other => m.extend(other.to_string().as_bytes()),
+                }
+                let length = (m.len() - start - 4) as u32;
+                m[start..start + 4].copy_from_slice(&length.to_be_bytes());
+            }
+        })
+    }
+
+    /// Tells the client that it may go on.
+    fn ready(&mut self) -> io::Result<()> {
+        let status = if self.in_transaction { b'T' } else { b'I' };
+        let mut out = Vec::new();
+        message(&mut out, b'Z', |m| m.push(status));
+        self.output.write_all(&out)?;
+        self.output.flush()
+    }
+
+    fn error(&mut self, error: &Error) -> io::Result<()> {
+        let code = match error {
+            Error::Syntax(_) => "42601",
+            Error::Query(_) => "42000",
+            Error::Corrupt(_) => "XX001",
+            Error::Io(_) => "58030",
+            Error::Busy => "55P03",
+            Error::Cancelled => "57014",
+        };
+        let mut out = Vec::new();
+        let text = match error {
+            Error::Query(text) => text.clone(), // clients add "ERROR:" themselves
+            other => other.to_string(),
+        };
+        error_message(&mut out, "ERROR", code, &text);
+        self.output.write_all(&out)
+    }
+}
+
+type Columns = Option<Vec<(String, DataType)>>;
+type Done = std::result::Result<(), Failure>;
+
+enum Failure {
+    /// The client gets to know it, and the connection goes on.
+    Statement(Error),
+    /// The connection cannot be used any more.
+    Connection(io::Error),
+}
+
+impl From<Error> for Failure {
+    fn from(e: Error) -> Failure {
+        Failure::Statement(e)
+    }
+}
+
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Failure {
+        Failure::Connection(e)
+    }
+}
+
+fn find<'m, T>(map: &'m HashMap<String, T>, name: &str, kind: &str) -> Result<&'m T> {
+    map.get(name).ok_or_else(|| not_found(kind, name))
+}
+
+fn not_found(kind: &str, name: &str) -> Error {
+    Error::Query(format!("no {kind} \"{name}\""))
+}
+
+/// Whether a result is what the client was told to expect.
+fn fits(output: &Output, expected: Option<&[(String, DataType)]>) -> bool {
+    let (Output::Rows { columns, rows }, Some(expected)) = (output, expected) else {
+        return !matches!(output, Output::Rows { .. }) && expected.is_none();
+    };
+    columns.iter().eq(expected.iter().map(|(name, _)| name))
+        && rows.iter().all(|row| {
+            let mut cells = row.iter().zip(expected);
+            cells.all(|(value, (_, t))| value.data_type().is_none_or(|actual| actual == *t))
+        })
+}
+
+/// What the client shows after a statement, such as "INSERT 0 5".
+fn tag(output: &Output, is_explain: bool) -> String {
+    match output {
+        Output::Nothing => String::new(),
+        Output::TableCreated => "CREATE TABLE".into(),
+        Output::IndexCreated => "CREATE INDEX".into(),
+        Output::Inserted(n) => format!("INSERT 0 {n}"), // the 0 is historical
+        Output::Updated(n) => format!("UPDATE {n}"),
+        Output::Deleted(n) => format!("DELETE {n}"),
+        Output::Begun => "BEGIN".into(),
+        Output::Committed => "COMMIT".into(),
+        Output::RolledBack => "ROLLBACK".into(),
+        Output::Rows { .. } if is_explain => "EXPLAIN".into(),
+        Output::Rows { rows, .. } => format!("SELECT {}", rows.len()),
+    }
+}
+
+// ---- types ----
+
+/// "unknown": the client leaves the type to us, as with 0.
+const UNKNOWN_ID: u32 = 705;
+
+/// The numbers that PostgreSQL gave to its types.
+fn type_id(data_type: DataType) -> u32 {
+    match data_type {
+        DataType::Bool => 16,
+        DataType::Int => 20,
+        DataType::Text => 25,
+        DataType::Float => 701,
+    }
+}
+
+/// Our type for a parameter that the client declared. Types that we do not
+/// have, such as dates, are kept as text.
+fn type_of_id(id: u32) -> Option<DataType> {
+    match id {
+        0 | UNKNOWN_ID => None,
+        16 => Some(DataType::Bool),
+        20 | 21 | 23 => Some(DataType::Int),
+        700 | 701 | 1700 => Some(DataType::Float),
+        _ => Some(DataType::Text),
+    }
+}
+
+fn from_text(bytes: &[u8], data_type: Option<DataType>) -> Option<Value> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    match data_type.unwrap_or(DataType::Text) {
+        DataType::Text => Some(Value::Text(text.into())),
+        DataType::Int => text.trim().parse().ok().map(Value::Int),
+        DataType::Float => finite(text.trim().parse().ok()?),
+        DataType::Bool => match text.trim().to_lowercase().as_str() {
+            "t" | "true" | "1" | "on" | "yes" => Some(Value::Bool(true)),
+            "f" | "false" | "0" | "off" | "no" => Some(Value::Bool(false)),
+            _ => None,
+        },
+    }
+}
+
+fn from_binary(bytes: &[u8], declared: u32, data_type: Option<DataType>) -> Option<Value> {
+    let data_type = data_type.unwrap_or(DataType::Text);
+    let id = match declared {
+        0 | UNKNOWN_ID => type_id(data_type),
+        id => id,
+    };
+    match id {
+        16 => Some(Value::Bool(bytes.first().is_some_and(|b| *b != 0))),
+        20 => Some(Value::Int(i64::from_be_bytes(bytes.try_into().ok()?))),
+        21 => Some(Value::Int(
+            i16::from_be_bytes(bytes.try_into().ok()?).into(),
+        )),
+        23 => Some(Value::Int(
+            i32::from_be_bytes(bytes.try_into().ok()?).into(),
+        )),
+        700 => finite(f32::from_be_bytes(bytes.try_into().ok()?).into()),
+        701 => finite(f64::from_be_bytes(bytes.try_into().ok()?)),
+        // text, varchar, char, name
+        25 | 1043 | 1042 | 19 => from_text(bytes, Some(DataType::Text)),
+        _ => None, // we do not know this encoding
+    }
+}
+
+/// The database has no infinity and no NaN.
+fn finite(n: f64) -> Option<Value> {
+    n.is_finite().then_some(Value::Float(n))
+}
+
+// ---- messages ----
+
+fn message(out: &mut Vec<u8>, kind: u8, content: impl FnOnce(&mut Vec<u8>)) {
+    out.push(kind);
+    let start = out.len();
+    out.extend([0; 4]);
+    content(out);
+    let length = (out.len() - start) as u32;
+    out[start..start + 4].copy_from_slice(&length.to_be_bytes());
+}
+
+fn error_message(out: &mut Vec<u8>, severity: &str, code: &str, text: &str) {
+    message(out, b'E', |m| {
+        for (field, value) in [
+            (b'S', severity),
+            (b'V', severity),
+            (b'C', code),
+            (b'M', text),
+        ] {
+            m.push(field);
+            put_text(m, value);
+        }
+        m.push(0);
+    });
+}
+
+/// Text in messages ends with a zero byte, so it cannot contain one.
+fn put_text(out: &mut Vec<u8>, text: &str) {
+    out.extend(text.bytes().filter(|b| *b != 0));
+    out.push(0);
+}
+
+fn read_content(input: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
+    let mut length = [0; 4];
+    input.read_exact(&mut length)?;
+    let length = (u32::from_be_bytes(length) as usize)
+        .checked_sub(4)
+        .filter(|n| *n <= max)
+        .ok_or_else(bad_message)?;
+    // Memory grows with what really arrives, not with what was announced.
+    let mut content = Vec::new();
+    input.take(length as u64).read_to_end(&mut content)?;
+    if content.len() == length {
+        Ok(content)
+    } else {
+        Err(io::ErrorKind::UnexpectedEof.into())
+    }
+}
+
+fn bad_message() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "bad message")
+}
+
+/// Whether value `i` is binary. One format may stand for all values, and none
+/// means text.
+fn format_of(formats: &[u16], i: usize) -> io::Result<bool> {
+    let format = match formats {
+        [] => 0,
+        [all] => *all,
+        list => *list.get(i).ok_or_else(bad_message)?,
+    };
+    match format {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(bad_message()),
+    }
+}
+
+struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        let (head, tail) = self.rest.split_at_checked(n).ok_or_else(bad_message)?;
+        self.rest = tail;
+        Ok(head)
+    }
+
+    fn byte(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> io::Result<u16> {
+        let bytes = self.take(2)?;
+        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn u32(&mut self) -> io::Result<u32> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn text(&mut self) -> io::Result<&'a str> {
+        let end = self.rest.iter().position(|b| *b == 0);
+        let bytes = self.take(end.ok_or_else(bad_message)?)?;
+        self.take(1)?;
+        std::str::from_utf8(bytes).map_err(|_| bad_message())
+    }
+
+    fn formats(&mut self) -> io::Result<Vec<u16>> {
+        let count = self.u16()?;
+        (0..count).map(|_| self.u16()).collect()
+    }
+}
