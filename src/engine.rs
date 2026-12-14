@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::ast::{
-    Column, ColumnDef, Default, DefaultDef, Expr, IndexKind, NewRows, OnDelete, Query, Reference,
+    Column, ColumnDef, Default, DefaultDef, Expr, IndexKind, KeyDef, NewRows, OnDelete, Reference,
     SelectItem, Statement, TableChange,
 };
 use crate::bind::Binder;
@@ -26,23 +26,24 @@ use crate::btree::{self, Cursor};
 use crate::catalog::{
     Catalog, ForeignKey, Index, StoredView, Table, check_type, column_index, convert,
 };
-use crate::changes::{Changes, check_references, check_unique, missing_entry};
+use crate::changes::{Changes, check_references, missing_entry, not_unique};
 use crate::codec::{
-    NULL_KEY, Stored, decode_id, decode_row, decode_stored, encode_row, encode_table, encode_view,
-    entry_key, entry_value, is_exact,
+    MAX_INDEX_COLUMNS, Stored, decode_id, decode_row, decode_stored, decode_used, encode_row,
+    encode_table, encode_view, entry_key, is_cut, split_entry, text_limit,
 };
 use crate::describe::{self, Description};
 use crate::disk::{Disk, FileDisk};
 use crate::error::{Error, Result};
-use crate::exec::matching_ids;
+use crate::exec::{matching_ids, read_row};
 use crate::expr::{Bound, NoQueries};
-use crate::pager::{NONE, PageId, Pager};
+use crate::pager::{NONE, PageId, Pager, Version};
 use crate::parser::parse;
 use crate::query;
+use crate::sort::Sorter;
 use crate::value::{DataType, Value};
 
-/// 16 MB of pages.
-const CACHE_PAGES: usize = 4096;
+/// 64 MB of pages.
+const CACHE_PAGES: usize = 16_384;
 
 /// Changes a row and, for a SERIAL column, the table's last number.
 type ChangeRow<'a> = dyn FnMut(&mut Table, &mut Vec<Value>) -> Result<()> + 'a;
@@ -73,22 +74,95 @@ pub enum Output {
     },
 }
 
-/// What a statement sees while a transaction is open.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum View {
-    /// Everything, including the changes of the transaction.
-    Latest,
-    /// Only what was there before it.
-    Committed,
+/// Takes the result of a query, piece by piece. `Break` means that nothing more
+/// is wanted.
+pub trait Receiver {
+    /// Comes once, before any row.
+    fn columns(&mut self, columns: Vec<(String, DataType)>) -> ControlFlow<()>;
+    fn row(&mut self, row: Vec<Value>) -> ControlFlow<()>;
+}
+
+/// A result kept in memory as a whole.
+#[derive(Default)]
+pub struct Collected {
+    pub columns: Vec<(String, DataType)>,
+    pub rows: Vec<Vec<Value>>,
+}
+
+impl Receiver for Collected {
+    fn columns(&mut self, columns: Vec<(String, DataType)>) -> ControlFlow<()> {
+        self.columns = columns;
+        ControlFlow::Continue(())
+    }
+
+    fn row(&mut self, row: Vec<Value>) -> ControlFlow<()> {
+        self.rows.push(row);
+        ControlFlow::Continue(())
+    }
 }
 
 pub struct Database {
     pager: Pager,
     /// With the changes of the open transaction.
-    catalog: Catalog,
+    catalog: Arc<Catalog>,
     catalog_root: PageId,
     /// The catalog as it was at BEGIN, while a transaction is open.
-    before_begin: Option<Catalog>,
+    before_begin: Option<Arc<Catalog>>,
+}
+
+/// The data as of one commit. Threads can read it while the database changes;
+/// the file keeps what it needs until it is dropped.
+pub struct Snapshot {
+    catalog: Arc<Catalog>,
+    version: Arc<Version>,
+}
+
+impl Snapshot {
+    /// See `Database::describe`.
+    pub fn describe(
+        &self,
+        statement: &Statement,
+        declared: &[Option<DataType>],
+    ) -> Result<Description> {
+        describe::describe(&self.catalog, statement, declared)
+    }
+
+    /// Runs SELECT or EXPLAIN. Setting `cancelled` stops it.
+    pub fn query(
+        &self,
+        statement: &Statement,
+        cancelled: Arc<AtomicBool>,
+        receiver: &mut dyn Receiver,
+    ) -> Result<()> {
+        let mut pager = self.version.reader(cancelled);
+        run_query(&mut pager, &self.catalog, statement, receiver)
+    }
+}
+
+fn run_query(
+    pager: &mut Pager,
+    catalog: &Catalog,
+    statement: &Statement,
+    receiver: &mut dyn Receiver,
+) -> Result<()> {
+    let (Statement::Select(query) | Statement::Explain(query)) = statement else {
+        return Err(Error::Query("this is not a query".into()));
+    };
+    let query = Binder::new(catalog).bind_query(query)?;
+    if let Statement::Explain(_) = statement {
+        let lines = query::explain(pager, &query)?;
+        let _ = receiver.columns(vec![("plan".into(), DataType::Text)]);
+        for line in lines {
+            let _ = receiver.row(vec![Value::Text(line)]);
+        }
+        return Ok(());
+    }
+    if receiver.columns(describe::typed(&query.columns)).is_break() {
+        return Ok(());
+    }
+    query::run(pager, &query, &[], usize::MAX, &mut |_, row| {
+        Ok(receiver.row(row))
+    })
 }
 
 impl Database {
@@ -103,28 +177,28 @@ impl Database {
         let mut cursor = Cursor::seek(&mut pager, root, &[])?;
         while let Some((key, value)) = cursor.next(&mut pager)? {
             match decode_stored(decode_id(&key)?, &value)? {
-                Stored::Table(name, table) => drop(catalog.tables.insert(name, Rc::new(table))),
-                Stored::View(name, view) => drop(catalog.views.insert(name, Rc::new(view))),
+                Stored::Table(name, table) => drop(catalog.tables.insert(name, Arc::new(table))),
+                Stored::View(name, view) => drop(catalog.views.insert(name, Arc::new(view))),
             }
         }
         Ok(Database {
             pager,
-            catalog,
+            catalog: Arc::new(catalog),
             catalog_root: root,
             before_begin: None,
         })
     }
 
-    pub fn tables(&self) -> &BTreeMap<String, Rc<Table>> {
+    pub fn tables(&self) -> &BTreeMap<String, Arc<Table>> {
         &self.catalog.tables
     }
 
     /// The table that a foreign key refers to.
-    pub fn table_by_id(&self, id: u64) -> Option<(&String, &Rc<Table>)> {
+    pub fn table_by_id(&self, id: u64) -> Option<(&String, &Arc<Table>)> {
         self.catalog.table_by_id(id)
     }
 
-    pub fn views(&self) -> &BTreeMap<String, Rc<StoredView>> {
+    pub fn views(&self) -> &BTreeMap<String, Arc<StoredView>> {
         &self.catalog.views
     }
 
@@ -154,7 +228,12 @@ impl Database {
             } if if_not_exists && self.catalog.tables.contains_key(&name) => {
                 Ok(Output::Skipped("CREATE TABLE"))
             }
-            Statement::CreateTable { name, columns, .. } => self.create_table(&name, columns),
+            Statement::CreateTable {
+                name,
+                columns,
+                keys,
+                ..
+            } => self.create_table(&name, columns, keys),
             Statement::CreateIndex {
                 name,
                 if_not_exists,
@@ -165,7 +244,7 @@ impl Database {
             Statement::CreateIndex {
                 name,
                 table,
-                column,
+                columns,
                 unique,
                 ..
             } => {
@@ -174,7 +253,7 @@ impl Database {
                 } else {
                     IndexKind::Plain
                 };
-                self.create_index(name, &table, &column, kind)
+                self.create_index(name, &table, &columns, kind)
             }
             Statement::CreateView {
                 name,
@@ -219,20 +298,41 @@ impl Database {
             Statement::Begin => self.begin(),
             Statement::Commit => self.commit(),
             Statement::Rollback => self.rollback(),
-            Statement::Select(query) => self.select(&query, false, View::Latest),
-            Statement::Explain(query) => self.select(&query, true, View::Latest),
+            Statement::Select(_) | Statement::Explain(_) => {
+                let mut found = Collected::default();
+                self.query(&statement, &mut found)?;
+                let columns = found.columns.into_iter();
+                Ok(Output::Rows {
+                    columns: columns.map(|(name, _)| name).collect(),
+                    rows: found.rows,
+                })
+            }
         }
     }
 
-    /// Runs a query for someone outside the open transaction: they see the
-    /// data as of the last commit. The old pages stay until the next commit,
-    /// so this needs no waiting and no copying.
-    pub fn run_outside(&mut self, statement: Statement) -> Result<Output> {
-        match statement {
-            Statement::Select(query) => self.select(&query, false, View::Committed),
-            Statement::Explain(query) => self.select(&query, true, View::Committed),
-            _ => Err(Error::Busy),
+    /// Runs SELECT or EXPLAIN without keeping the whole result in memory. It
+    /// sees the changes of the open transaction.
+    pub fn query(&mut self, statement: &Statement, receiver: &mut dyn Receiver) -> Result<()> {
+        run_query(&mut self.pager, &self.catalog, statement, receiver)
+    }
+
+    /// Sorting more than this many bytes of rows uses temporary files.
+    pub fn set_sort_memory(&self, bytes: usize) {
+        self.pager.set_sort_memory(bytes);
+    }
+
+    /// The data as of the last commit.
+    pub fn snapshot(&self) -> Snapshot {
+        let catalog = self.before_begin.as_ref().unwrap_or(&self.catalog);
+        Snapshot {
+            catalog: catalog.clone(),
+            version: self.pager.version(),
         }
+    }
+
+    /// Grows whenever something is saved.
+    pub fn commit_number(&self) -> u64 {
+        self.pager.commit_number()
     }
 
     /// Tells which parameters a statement needs and which columns it returns.
@@ -241,16 +341,8 @@ impl Database {
         &self,
         statement: &Statement,
         declared: &[Option<DataType>],
-        view: View,
     ) -> Result<Description> {
-        describe::describe(self.visible(view), statement, declared)
-    }
-
-    fn visible(&self, view: View) -> &Catalog {
-        match (&self.before_begin, view) {
-            (Some(catalog), View::Committed) => catalog,
-            _ => &self.catalog,
-        }
+        describe::describe(&self.catalog, statement, declared)
     }
 
     /// Set this to true from any thread to stop the running statement. It must
@@ -259,7 +351,12 @@ impl Database {
         self.pager.cancel_flag()
     }
 
-    fn create_table(&mut self, name: &str, definitions: Vec<ColumnDef>) -> Result<Output> {
+    fn create_table(
+        &mut self,
+        name: &str,
+        definitions: Vec<ColumnDef>,
+        keys: Vec<KeyDef>,
+    ) -> Result<Output> {
         self.catalog.check_is_new(name)?;
         reject_duplicates(definitions.iter().map(|c| c.name.as_str()))?;
         let mut table = Table {
@@ -275,6 +372,15 @@ impl Database {
         for (i, mut definition) in definitions.into_iter().enumerate() {
             references.extend(definition.references.take().map(|r| (i, r)));
             self.add_column(name, &mut table, definition)?;
+        }
+        for key in keys {
+            let columns = index_columns(&key.columns, &table)?;
+            if key.kind == IndexKind::Primary {
+                for column in &columns {
+                    table.columns[*column].not_null = true;
+                }
+            }
+            self.add_key(name, &mut table, columns, key.kind)?;
         }
         // Only now, because a table may refer to its own later columns.
         for (column, reference) in references {
@@ -307,7 +413,13 @@ impl Database {
                         reference.table
                     ))
                 })?;
-                primary.column
+                let [column] = primary.columns[..] else {
+                    return Err(Error::Query(format!(
+                        "the PRIMARY KEY of \"{}\" has several columns; name the one to refer to",
+                        reference.table
+                    )));
+                };
+                column
             }
         };
         let (own, other) = (&table.columns[column], &parent.columns[parent_column]);
@@ -349,14 +461,14 @@ impl Database {
         let id = self.catalog.next_id();
         let view = StoredView { id, columns, sql };
         // Binding finds mistakes now and not at the first use.
-        let mut catalog = self.catalog.clone();
-        catalog.views.insert(name.clone(), Rc::new(view.clone()));
+        let mut catalog = Catalog::clone(&self.catalog);
+        catalog.views.insert(name.clone(), Arc::new(view.clone()));
         Binder::new(&catalog).view(&name)?;
         self.save(|pager, root| {
             let description = encode_view(&name, &view);
             btree::insert(pager, root, &id.to_be_bytes(), &description)
         })?;
-        self.catalog = catalog;
+        self.catalog = Arc::new(catalog);
         Ok(Output::ViewCreated)
     }
 
@@ -367,7 +479,7 @@ impl Database {
         };
         let id = view.id;
         self.save(|pager, root| btree::delete(pager, root, &id.to_be_bytes()))?;
-        self.catalog.views.remove(name);
+        Arc::make_mut(&mut self.catalog).views.remove(name);
         Ok(Output::ViewDropped)
     }
 
@@ -397,28 +509,45 @@ impl Database {
         if column.serial && table.columns.iter().any(|c| c.serial) {
             return Err(Error::Query("a table can have one SERIAL column".into()));
         }
-        let base = match definition.key {
-            IndexKind::Plain => None,
-            IndexKind::Unique => Some(format!("{name}_{}_key", column.name)),
-            IndexKind::Primary => Some(format!("{name}_pkey")),
-        };
-        if let Some(base) = base {
-            let is_primary = |i: &Index| i.kind == IndexKind::Primary;
-            if definition.key == IndexKind::Primary && table.indexes.iter().any(is_primary) {
+        table.columns.push(column);
+        if definition.key != IndexKind::Plain {
+            self.add_key(name, table, vec![table.columns.len() - 1], definition.key)?;
+        }
+        Ok(())
+    }
+
+    /// Adds an empty index that keeps the values of some columns unique.
+    fn add_key(
+        &self,
+        name: &str,
+        table: &mut Table,
+        columns: Vec<usize>,
+        kind: IndexKind,
+    ) -> Result<()> {
+        let is_primary = |i: &Index| i.kind == IndexKind::Primary;
+        let base = if kind == IndexKind::Primary {
+            if table.indexes.iter().any(is_primary) {
                 return Err(Error::Query("a table can have one PRIMARY KEY".into()));
             }
-            // Add a number if the name is taken.
-            let mut names = std::iter::once(base.clone())
-                .chain((1..).map(|n| format!("{base}{n}")))
-                .filter(|name| self.catalog.find_index(name).is_none());
-            table.indexes.push(Index {
-                name: names.next().unwrap_or(base), // the names never end
-                column: table.columns.len(),
-                kind: definition.key,
-                root: NONE,
-            });
-        }
-        table.columns.push(column);
+            format!("{name}_pkey")
+        } else {
+            let names = columns.iter().map(|i| table.columns[*i].name.as_str());
+            format!("{name}_{}_key", names.collect::<Vec<_>>().join("_"))
+        };
+        // Add a number if the name is taken.
+        let is_new = |name: &String| {
+            self.catalog.find_index(name).is_none() && table.indexes.iter().all(|i| i.name != *name)
+        };
+        let mut names = std::iter::once(base.clone())
+            .chain((1..).map(|n| format!("{base}{n}")))
+            .filter(is_new);
+        let name = names.next().unwrap_or(base); // the names never end
+        table.indexes.push(Index {
+            name,
+            columns,
+            kind,
+            root: NONE,
+        });
         Ok(())
     }
 
@@ -426,18 +555,18 @@ impl Database {
         &mut self,
         name: String,
         table_name: &str,
-        column: &str,
+        columns: &[String],
         kind: IndexKind,
     ) -> Result<Output> {
         if self.catalog.find_index(&name).is_some() {
             return Err(Error::Query(format!("index \"{name}\" already exists")));
         }
         let table = self.copy_of(table_name)?;
-        let column = column_index(column, &table.columns)?;
+        let columns = index_columns(columns, &table)?;
         self.change(table_name, table, |pager, table| {
             table.indexes.push(Index {
                 name,
-                column,
+                columns,
                 kind,
                 root: NONE,
             });
@@ -461,7 +590,7 @@ impl Database {
             btree::clear(pager, table.root)?;
             btree::delete(pager, catalog, &table.id.to_be_bytes())
         })?;
-        self.catalog.tables.remove(name);
+        Arc::make_mut(&mut self.catalog).tables.remove(name);
         Ok(Output::TableDropped)
     }
 
@@ -477,10 +606,12 @@ impl Database {
         if index.kind == IndexKind::Unique {
             let mut others = table.indexes.iter().enumerate();
             let has_other = others.any(|(other, x)| {
-                other != i && x.column == index.column && x.kind != IndexKind::Plain
+                other != i && x.columns == index.columns && x.kind != IndexKind::Plain
             });
-            if !has_other {
-                self.check_not_referred(table_name, &table, index.column)?;
+            if let [column] = index.columns[..]
+                && !has_other
+            {
+                self.check_not_referred(table_name, &table, column)?;
             }
         }
         self.change(table_name, table, |pager, table| {
@@ -567,11 +698,11 @@ impl Database {
                     key.parent_column -= usize::from(key.parent == id && key.parent_column > i);
                 }
                 self.change_all(name, table, others, |pager, table| {
-                    for index in table.indexes.extract_if(.., |index| index.column == i) {
+                    for index in table.indexes.extract_if(.., |x| x.columns.contains(&i)) {
                         btree::clear(pager, index.root)?;
                     }
-                    for index in &mut table.indexes {
-                        index.column -= usize::from(index.column > i);
+                    for column in table.indexes.iter_mut().flat_map(|x| &mut x.columns) {
+                        *column -= usize::from(*column > i);
                     }
                     let width = table.columns.len();
                     if table.columns.remove(i).serial {
@@ -592,7 +723,7 @@ impl Database {
             TableChange::RenameTable(new_name) => {
                 self.catalog.check_is_new(&new_name)?;
                 self.change(&new_name, table, |_, _| Ok(()))?;
-                self.catalog.tables.remove(name);
+                Arc::make_mut(&mut self.catalog).tables.remove(name);
             }
         }
         Ok(Output::TableAltered)
@@ -764,27 +895,6 @@ impl Database {
         Ok(binder.bind_bool(&filter)?.into_parts())
     }
 
-    fn select(&mut self, query: &Query, explain: bool, view: View) -> Result<Output> {
-        let query = Binder::new(self.visible(view)).bind_query(query)?;
-        if explain {
-            let lines = query::explain(&mut self.pager, &query)?;
-            return Ok(Output::Rows {
-                columns: vec!["plan".into()],
-                rows: lines.into_iter().map(|l| vec![Value::Text(l)]).collect(),
-            });
-        }
-        let mut rows = Vec::new();
-        query::run(&mut self.pager, &query, &[], usize::MAX, &mut |_, row| {
-            rows.push(row);
-            Ok(ControlFlow::Continue(()))
-        })?;
-        let columns = query.columns.iter().map(|(name, _)| name.clone());
-        Ok(Output::Rows {
-            columns: columns.collect(),
-            rows,
-        })
-    }
-
     /// Checks that every page can be read and that the indexes agree with
     /// their tables.
     pub fn check(&mut self) -> Result<()> {
@@ -797,7 +907,7 @@ impl Database {
                 rows += 1;
                 let row = decode_row(&row, table.columns.len())?;
                 for index in &table.indexes {
-                    let key = entry_key(&row[index.column], decode_id(&id)?);
+                    let key = entry_key(index, &row, decode_id(&id)?);
                     if btree::get(pager, index.root, &key)?.is_none() {
                         return Err(missing_entry(index));
                     }
@@ -805,22 +915,28 @@ impl Database {
             }
             for index in &table.indexes {
                 let mut entries = 0;
-                let mut last = Vec::new();
+                let mut last = None;
                 let mut cursor = Cursor::seek(pager, index.root, &[])?;
                 while let Some((key, _)) = cursor.next(pager)? {
                     entries += 1;
-                    let value = entry_value(&key);
-                    if index.kind != IndexKind::Plain
-                        && value == last
-                        && value != NULL_KEY
-                        && is_exact(value)
-                    {
-                        return Err(Error::Corrupt(format!(
-                            "index \"{}\" has a value twice",
-                            index.name
-                        )));
+                    if index.kind == IndexKind::Plain {
+                        continue;
                     }
-                    last = value.to_vec();
+                    let (values, id) = split_entry(&key)?;
+                    if let Some((last, other)) = &last
+                        && last == values
+                    {
+                        let row = read_row(pager, table, id)?;
+                        let other = read_row(pager, table, *other)?;
+                        let mut columns = index.columns.iter();
+                        if columns.all(|i| row[*i] == other[*i] && row[*i] != Value::Null) {
+                            return Err(Error::Corrupt(format!(
+                                "index \"{}\" has a value twice",
+                                index.name
+                            )));
+                        }
+                    }
+                    last = Some((values.to_vec(), id));
                 }
                 if entries != rows {
                     return Err(Error::Corrupt(format!(
@@ -861,13 +977,13 @@ impl Database {
         Ok(Output::RolledBack)
     }
 
-    fn end_transaction(&mut self) -> Result<Catalog> {
+    fn end_transaction(&mut self) -> Result<Arc<Catalog>> {
         self.before_begin
             .take()
             .ok_or_else(|| Error::Query("no transaction is open".into()))
     }
 
-    fn restore(&mut self, catalog: Catalog) {
+    fn restore(&mut self, catalog: Arc<Catalog>) {
         self.pager.rollback();
         self.catalog_root = self.pager.catalog_root();
         self.catalog = catalog;
@@ -905,7 +1021,9 @@ impl Database {
             store_table(pager, catalog, name, &table)
         })?;
         for (name, table) in others.into_iter().chain([(name.to_string(), table)]) {
-            self.catalog.tables.insert(name, Rc::new(table));
+            Arc::make_mut(&mut self.catalog)
+                .tables
+                .insert(name, Arc::new(table));
         }
         Ok(())
     }
@@ -913,8 +1031,7 @@ impl Database {
     /// Runs `work`, which changes rows, and checks the rules afterwards. Keeps
     /// all changes or none.
     fn write(&mut self, work: impl FnOnce(&mut Pager, &mut Changes) -> Result<()>) -> Result<()> {
-        // Taken out for a moment, so that `save` can change the rest.
-        let catalog = std::mem::take(&mut self.catalog);
+        let catalog = self.catalog.clone();
         let mut changes = Changes::new(&catalog);
         let saved = self.save(|pager, root| {
             work(pager, &mut changes)?;
@@ -925,10 +1042,12 @@ impl Database {
             Ok(())
         });
         let changed = changes.tables;
-        self.catalog = catalog;
+        drop(catalog); // so that it can be changed in place
         saved?;
         for (name, table) in changed {
-            self.catalog.tables.insert(name, Rc::new(table));
+            Arc::make_mut(&mut self.catalog)
+                .tables
+                .insert(name, Arc::new(table));
         }
         Ok(())
     }
@@ -980,18 +1099,69 @@ fn rewrite_rows(
     btree::clear(pager, old_root)
 }
 
-/// Adds all rows to index `i`, which is empty.
+/// Adds all rows to index `i`, which is empty. The entries are sorted first:
+/// then each goes next to the one before, instead of all over the file.
 fn fill_index(pager: &mut Pager, name: &str, table: &mut Table, i: usize) -> Result<()> {
-    let column = table.indexes[i].column;
+    let index = table.indexes[i].clone();
+    let mut sorter = Sorter::new(&[false], usize::MAX, pager.sort_memory());
     let mut cursor = Cursor::seek(pager, table.root, &[])?;
-    while let Some((id, row)) = cursor.next(pager)? {
-        let row = decode_row(&row, table.columns.len())?;
-        let id = decode_id(&id)?;
-        let key = entry_key(&row[column], id);
-        btree::insert(pager, &mut table.indexes[i].root, &key, &[])?;
-        check_unique(pager, name, table, &table.indexes[i], &row[column], id)?;
+    let columns = 0..table.columns.len();
+    let used: Vec<bool> = columns.map(|c| index.columns.contains(&c)).collect();
+    let mut row = vec![Value::Null; used.len()];
+    while let Some(id) = cursor.next_with(pager, |id, bytes| {
+        decode_used(bytes, &mut row, &used)?;
+        decode_id(id)
+    })? {
+        let key = entry_key(&index, &row, id);
+        let mut values = index.columns.iter().map(|column| &row[*column]);
+        let can_repeat = index.kind == IndexKind::Plain || values.any(|v| *v == Value::Null);
+        let keys = vec![Value::Blob(key)];
+        sorter.add(pager, keys, vec![Value::Bool(can_repeat)])?;
+    }
+    let mut sorted = sorter.finish(pager)?;
+    // The rows whose values have the same key as the current ones.
+    let mut equal: Vec<u64> = Vec::new();
+    let mut last = Vec::new();
+    while let Some((key, can_repeat)) = sorted.next(pager)? {
+        let ([Value::Blob(key)], [Value::Bool(can_repeat)]) = (&key[..], &can_repeat[..]) else {
+            continue; // there are no others
+        };
+        btree::insert(pager, &mut table.indexes[i].root, key, &[])?;
+        if *can_repeat {
+            continue;
+        }
+        let (values, id) = split_entry(key)?;
+        if last != values {
+            equal.clear();
+            last = values.to_vec();
+        }
+        if !equal.is_empty() {
+            // Only the beginning of long texts is in the key.
+            let row = read_row(pager, table, id)?;
+            let limit = text_limit(index.columns.len());
+            for other in &equal {
+                let other = read_row(pager, table, *other)?;
+                if index.columns.iter().all(|i| row[*i] == other[*i]) {
+                    return Err(not_unique(name, table, &index, &row));
+                }
+            }
+            debug_assert!(index.columns.iter().any(|i| is_cut(&row[*i], limit - 1)));
+        }
+        equal.push(id);
     }
     Ok(())
+}
+
+/// The positions of the columns that an index shall have.
+fn index_columns(names: &[String], table: &Table) -> Result<Vec<usize>> {
+    if names.len() > MAX_INDEX_COLUMNS {
+        return Err(Error::Query(format!(
+            "an index can have at most {MAX_INDEX_COLUMNS} columns"
+        )));
+    }
+    reject_duplicates(names.iter().map(String::as_str))?;
+    let columns = names.iter().map(|name| column_index(name, &table.columns));
+    columns.collect()
 }
 
 fn reject_duplicates<'a>(names: impl Iterator<Item = &'a str>) -> Result<()> {

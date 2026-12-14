@@ -762,7 +762,7 @@ fn deep_nesting_is_an_error() {
 #[test]
 fn opens_files_of_version_0_8() {
     let bytes = include_bytes!("files/version-0.8.gzsql");
-    let mut db = Database::with_disk(Box::new(MemoryDisk(bytes.to_vec())), 100).unwrap();
+    let mut db = Database::with_disk(Box::new(MemoryDisk::with(bytes)), 100).unwrap();
     db.check().unwrap();
     for sql in [
         "CREATE TABLE parts (bill INT REFERENCES bills ON DELETE CASCADE)",

@@ -453,6 +453,88 @@ fn a_statement_can_be_cancelled() {
 
 /// Money moves between accounts from many connections at once; the total must
 /// be right at every moment and at the end.
+/// Takes many minutes, unless it is cancelled.
+const ENDLESS: &str = "SELECT COUNT(*) FROM t a JOIN t b ON TRUE JOIN t c ON TRUE JOIN t d ON TRUE WHERE a.n + b.n + c.n + d.n < 0";
+
+fn start_with_numbers() -> u16 {
+    let port = start();
+    let mut c = Client::new(port);
+    c.query("CREATE TABLE t (n INT)");
+    let rows: Vec<String> = (0..1000).map(|n| format!("({n})")).collect();
+    c.query(&format!("INSERT INTO t VALUES {}", rows.join(",")));
+    port
+}
+
+#[test]
+fn a_long_query_keeps_nobody_waiting() {
+    let port = start_with_numbers();
+    let mut slow: Vec<Client> = (0..3).map(|_| Client::new(port)).collect();
+    for client in &mut slow {
+        client.send('Q', format!("{ENDLESS}\0").as_bytes());
+    }
+    thread::sleep(Duration::from_millis(100));
+    let mut c = Client::new(port);
+    // Reading, writing, changing tables that are being read.
+    for n in 1..50 {
+        assert_eq!(c.query("INSERT INTO t VALUES (-1)"), ["INSERT 0 1", "I"]);
+        let wanted = [(1000 + n).to_string(), "SELECT 1".into(), "I".into()];
+        assert_eq!(c.query("SELECT COUNT(*) FROM t"), wanted);
+    }
+    assert_eq!(c.query("DROP TABLE t"), ["DROP TABLE", "I"]);
+    assert_eq!(c.query("SELECT * FROM t"), ["42000", "I"]);
+    // Each is stopped alone.
+    slow[1].cancel();
+    assert_eq!(slow[1].answer(), ["57014", "I"]);
+    assert_eq!(slow[1].query("SELECT 1"), ["1", "SELECT 1", "I"]);
+    for i in [0, 2] {
+        slow[i].stream.set_nonblocking(true).unwrap();
+        let error = slow[i].stream.read(&mut [0]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        slow[i].stream.set_nonblocking(false).unwrap();
+        slow[i].cancel();
+        assert_eq!(slow[i].answer(), ["57014", "I"]);
+    }
+}
+
+#[test]
+fn rows_arrive_while_the_query_runs() {
+    let port = start_with_numbers();
+    let mut c = Client::new(port);
+    // A hundred million rows would never fit, but the first ones are there at once.
+    c.send(
+        'Q',
+        b"SELECT a.n, 'some text' FROM t a JOIN t b ON TRUE JOIN t c ON TRUE\0",
+    );
+    assert_eq!(c.receive().0, 'T');
+    for _ in 0..10_000 {
+        assert_eq!(c.receive().0, 'D');
+    }
+    // It reads what was there when it began.
+    let mut other = Client::new(port);
+    assert_eq!(other.query("DELETE FROM t"), ["DELETE 1000", "I"]);
+    for _ in 0..10_000 {
+        assert_eq!(c.receive().0, 'D');
+    }
+    c.cancel();
+    let rest = c.answer();
+    assert_eq!(rest[rest.len() - 2..], ["57014", "I"]);
+    // An error in the middle comes after the rows before it.
+    other.query("INSERT INTO t VALUES (2), (1), (0), (5)");
+    let wanted = ["5", "10", "42000", "I"];
+    assert_eq!(c.query("SELECT 10 / n FROM t"), wanted);
+    // Whoever leaves in the middle does no harm.
+    other.query("INSERT INTO t SELECT a.n FROM t a JOIN t b ON TRUE JOIN t c ON TRUE JOIN t d ON TRUE JOIN t e ON TRUE");
+    for _ in 0..70 {
+        let mut gone = Client::new(port);
+        gone.send(
+            'Q',
+            b"SELECT * FROM t a JOIN t b ON TRUE JOIN t c ON TRUE\0",
+        );
+        assert_eq!(gone.receive().0, 'T');
+    }
+    assert_eq!(c.query("SELECT MAX(n) FROM t"), ["5", "SELECT 1", "I"]);
+}
+
 #[test]
 fn concurrent_transactions_stay_correct() {
     let port = start();

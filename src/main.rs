@@ -2,13 +2,15 @@
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::{Ipv4Addr, TcpListener};
+use std::ops::ControlFlow;
 use std::process::ExitCode;
 
-use gzsql::ast::{Column, Default, IndexKind, OnDelete};
+use gzsql::ast::{Column, Default, IndexKind, OnDelete, Statement};
 use gzsql::catalog::{Index, Table};
-use gzsql::engine::{Database, Output};
+use gzsql::engine::{Database, Output, Receiver};
 use gzsql::error::Result;
 use gzsql::lexer::split_statements;
+use gzsql::parser::parse;
 use gzsql::server;
 use gzsql::value::{DataType, Value};
 
@@ -27,7 +29,7 @@ End every SQL statement with ';'. It may span several lines.
     GROUP BY user_id HAVING COUNT(*) > 1 ORDER BY sum DESC;
   UPDATE users SET score = score + 1 WHERE id = 1;
   DELETE FROM users WHERE active = false;
-  CREATE INDEX users_name ON users (name);
+  CREATE INDEX users_name ON users (name);   also (name, score)
   ALTER TABLE users ADD city TEXT;   also DROP city, RENAME city TO town,
                                      RENAME TO people
   DROP INDEX users_name;
@@ -190,7 +192,18 @@ fn run(path: &str) -> Result<bool> {
 }
 
 fn run_statement(out: &mut impl Write, db: &mut Database, sql: &str) -> Result<bool> {
-    match db.execute(sql) {
+    let output = match parse(sql) {
+        Ok(None) => Ok(Output::Nothing),
+        Ok(Some(statement @ (Statement::Select(_) | Statement::Explain(_)))) => {
+            let mut printer = Printer::new(out);
+            let result = db.query(&statement, &mut printer);
+            printer.finish(result.is_ok())?;
+            result.map(|()| Output::Nothing)
+        }
+        Ok(Some(statement)) => db.run(statement),
+        Err(e) => Err(e),
+    };
+    match output {
         Ok(Output::Nothing) => {}
         Ok(Output::TableCreated) => writeln!(out, "Table created.")?,
         Ok(Output::IndexCreated) => writeln!(out, "Index created.")?,
@@ -206,7 +219,12 @@ fn run_statement(out: &mut impl Write, db: &mut Database, sql: &str) -> Result<b
         Ok(Output::Begun) => writeln!(out, "Transaction started.")?,
         Ok(Output::Committed) => writeln!(out, "Transaction saved.")?,
         Ok(Output::RolledBack) => writeln!(out, "Transaction undone.")?,
-        Ok(Output::Rows { columns, rows }) => print_rows(out, &columns, &rows)?,
+        Ok(Output::Rows { columns, rows }) => {
+            let mut printer = Printer::new(out);
+            printer.names = columns;
+            let _ = rows.into_iter().try_for_each(|row| printer.row(row));
+            printer.finish(true)?;
+        }
         Err(e) => {
             eprintln!("{e}");
             return Ok(false);
@@ -225,7 +243,7 @@ fn print_tables(out: &mut impl Write, db: &Database) -> io::Result<()> {
             .iter()
             .enumerate()
             .map(|(i, column)| {
-                let is_primary = |x: &Index| x.column == i && x.kind == IndexKind::Primary;
+                let is_primary = |x: &Index| x.columns == [i] && x.kind == IndexKind::Primary;
                 let mut text = describe_column(column, table.indexes.iter().any(is_primary));
                 text.push_str(&describe_references(db, table, i));
                 text
@@ -233,12 +251,18 @@ fn print_tables(out: &mut impl Write, db: &Database) -> io::Result<()> {
             .collect();
         writeln!(out, "{name} ({})", columns.join(", "))?;
         for index in &table.indexes {
-            let column = &table.columns[index.column].name;
-            let unique = match index.kind {
+            let columns = index
+                .columns
+                .iter()
+                .map(|i| table.columns[*i].name.as_str());
+            let columns: Vec<&str> = columns.collect();
+            let kind = match index.kind {
                 IndexKind::Plain => "",
-                IndexKind::Unique | IndexKind::Primary => "unique ",
+                IndexKind::Unique => "unique ",
+                IndexKind::Primary if columns.len() > 1 => "primary key ",
+                IndexKind::Primary => "unique ",
             };
-            writeln!(out, "  {unique}index {} ({column})", index.name)?;
+            writeln!(out, "  {kind}index {} ({})", index.name, columns.join(", "))?;
         }
     }
     for (name, view) in db.views() {
@@ -296,27 +320,90 @@ fn describe_column(column: &Column, is_primary: bool) -> String {
     text
 }
 
-fn print_rows(out: &mut impl Write, columns: &[String], rows: &[Vec<Value>]) -> io::Result<()> {
-    let cells: Vec<Vec<String>> = rows
-        .iter()
-        .map(|row| row.iter().map(cell).collect())
-        .collect();
-    let widths: Vec<usize> = columns
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let longest = cells.iter().map(|row| row[i].chars().count()).max();
-            longest.unwrap_or(0).max(name.chars().count())
-        })
-        .collect();
+/// Prints rows as a table while they come.
+struct Printer<'a, W: Write> {
+    out: &'a mut W,
+    names: Vec<String>,
+    /// The first rows wait, to see how wide the columns must be.
+    waiting: Vec<Vec<String>>,
+    /// Known once these rows are printed.
+    widths: Option<Vec<usize>>,
+    count: usize,
+    result: io::Result<()>,
+}
 
-    print_line(out, columns, &widths)?;
-    let rule: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
-    writeln!(out, "-{}-", rule.join("-+-"))?;
-    for row in &cells {
-        print_line(out, row, &widths)?;
+/// Later rows may be wider than these, which moves their columns.
+const MEASURED_ROWS: usize = 10_000;
+
+impl<'a, W: Write> Printer<'a, W> {
+    fn new(out: &'a mut W) -> Printer<'a, W> {
+        Printer {
+            out,
+            names: Vec::new(),
+            waiting: Vec::new(),
+            widths: None,
+            count: 0,
+            result: Ok(()),
+        }
     }
-    writeln!(out, "({})", count_rows(rows.len()))
+
+    fn print_waiting(&mut self) -> io::Result<()> {
+        let names = self.names.iter().enumerate();
+        let widths = names.map(|(i, name)| {
+            let longest = self.waiting.iter().map(|row| row[i].chars().count()).max();
+            longest.unwrap_or(0).max(name.chars().count())
+        });
+        let widths: Vec<usize> = widths.collect();
+        print_line(self.out, &self.names, &widths)?;
+        let rule: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+        writeln!(self.out, "-{}-", rule.join("-+-"))?;
+        for row in self.waiting.drain(..) {
+            print_line(self.out, &row, &widths)?;
+        }
+        self.widths = Some(widths);
+        Ok(())
+    }
+
+    fn add(&mut self, row: &[Value]) -> io::Result<()> {
+        self.count += 1;
+        let cells: Vec<String> = row.iter().map(cell).collect();
+        if let Some(widths) = &self.widths {
+            return print_line(self.out, &cells, widths);
+        }
+        self.waiting.push(cells);
+        if self.waiting.len() == MEASURED_ROWS {
+            self.print_waiting()?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, is_complete: bool) -> io::Result<()> {
+        self.result?;
+        self.result = Ok(());
+        if is_complete && self.widths.is_none() {
+            self.print_waiting()?;
+        }
+        if is_complete {
+            writeln!(self.out, "({})", count_rows(self.count))?;
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write> Receiver for Printer<'_, W> {
+    fn columns(&mut self, columns: Vec<(String, DataType)>) -> ControlFlow<()> {
+        self.names = columns.into_iter().map(|(name, _)| name).collect();
+        ControlFlow::Continue(())
+    }
+
+    fn row(&mut self, row: Vec<Value>) -> ControlFlow<()> {
+        self.result = self.add(&row);
+        if self.result.is_ok() {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    }
 }
 
 fn print_line(out: &mut impl Write, cells: &[String], widths: &[usize]) -> io::Result<()> {

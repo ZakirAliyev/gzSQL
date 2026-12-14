@@ -23,6 +23,7 @@ Needs a recent stable Rust (written with 1.100).
 cargo run -- my.db        # interactive; the file is created if missing
 cargo run -- my.db < f.sql
 cargo test
+cargo bench --bench speed  # how long everyday work takes; `-- sort` runs a part
 
 cargo run --release -- serve my.db        # for PostgreSQL clients, port 5433
 psql -h 127.0.0.1 -p 5433
@@ -33,9 +34,11 @@ psql -h 127.0.0.1 -p 5433
 - `CREATE TABLE [IF NOT EXISTS] t (col TYPE [rules], ...)`, see the types below.
   The rules are `NOT NULL`, `PRIMARY KEY`, `UNIQUE`, `REFERENCES` (see foreign
   keys below) and `DEFAULT value`, which may be `NOW()` or `CURRENT_DATE`.
+  A key may have several columns: `PRIMARY KEY (a, b)`, `UNIQUE (a, b)`.
 - `ALTER TABLE t ADD col TYPE [rules]`, `DROP col`, `RENAME col TO new`,
   `RENAME TO new`
-- `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON t (col)`
+- `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON t (col, ...)`, with up to 8
+  columns
 - `CREATE VIEW [IF NOT EXISTS] name [(cols)] AS query`
 - `DROP TABLE [IF EXISTS] t`, `DROP INDEX [IF EXISTS] name`,
   `DROP VIEW [IF EXISTS] name`
@@ -80,7 +83,21 @@ psql -h 127.0.0.1 -p 5433
 after the largest number so far, including those given by hand. UNIQUE allows
 many NULLs, and is checked at the end of an `UPDATE`, so `SET id = id + 1` works.
 
-Without `ORDER BY`, the order of joined rows is not promised.
+Without `ORDER BY`, the order of rows is not promised. Neither is the order of
+rows that are equal under `ORDER BY`: it depends on the plan. Add a key as the
+last column where it matters, as with `LIMIT` and `OFFSET`.
+
+### Indexes
+
+```sql
+CREATE INDEX orders_user ON orders (user_id, day);
+```
+
+Such an index finds the rows of one `user_id`, or those of one `user_id` and a
+range of days. It does not help to find a day alone: conditions must begin with
+the first column. It also gives the rows in order, so
+`WHERE user_id = 7 ORDER BY day DESC LIMIT 10` reads ten rows, and
+`MAX(day) ... WHERE user_id = 7` reads one. `EXPLAIN` shows which index is used.
 
 ### Foreign keys
 
@@ -94,10 +111,10 @@ CREATE TABLE orders (
 ```
 
 `ON DELETE` may be `NO ACTION` or `RESTRICT` (both refuse, and are the default),
-`CASCADE` or `SET NULL`. The column referred to must be a `PRIMARY KEY` or
-`UNIQUE` and have the same type. Keys are checked at the end of each statement,
-so the order of the rows in it does not matter. A table, column or index that a
-key needs cannot be dropped.
+`CASCADE` or `SET NULL`. A foreign key has one column. The column referred to
+must be a `PRIMARY KEY` or `UNIQUE` by itself and have the same type. Keys are
+checked at the end of each statement, so the order of the rows in it does not
+matter. A table, column or index that a key needs cannot be dropped.
 
 The referring column gets no index by itself. Make one if rows of the other
 table are deleted often, or each such statement reads the whole table.
@@ -160,21 +177,30 @@ end gets at least 16 digits. Casts round half away from zero: 2.5 becomes 3.
 
 text → `lexer` → `parser` → `engine` → `btree` → `pager` → `disk`
 
-`server` runs the statements of all clients on one thread; `connection` speaks
-the protocol with each of them.
+`server` runs the changes of all clients on one thread and each query on the
+thread of its client; `connection` speaks the protocol with each of them.
 
 A query goes from `engine` through `bind` (finds what the names stand for and
 checks types) to `query`, which uses `plan` (chooses how to read the tables),
-`exec` (reads and joins them), `group` and `window`. Changes of rows go through
+`exec` (reads and joins them), `group`, `window` and `sort`. Changes of rows go through
 `changes`, which keeps `UNIQUE` and the foreign keys.
 
-- The file is made of 4 KB pages. At most 16 MB of them are kept in memory, so
-  a table may be larger than RAM. (A query's result still has to fit.)
-- Tables and indexes are B+Trees. An index is a tree of (value, row number).
+- The file is made of 4 KB pages. At most 64 MB of them are kept in memory, and
+  as much again for pages that are not saved yet, so a table may be larger than
+  RAM. So may a query's result: rows are passed on as they are found.
+- Tables and indexes are B+Trees. An index is a tree of (values, row number).
   `PRIMARY KEY` and `UNIQUE` make an index too, which refuses equal values.
 - **Planner:** it estimates row counts from the shape of the B+Trees, so no
   statistics are stored. From those it chooses the order of the tables, index or
-  full scan, and for each join an index lookup or a hash table.
+  full scan, and for each join an index lookup or a hash table. Where only a few
+  rows are wanted, reading in the order of an index can save the sorting.
+- **Sorting:** what needs more than 64 MB is sorted in parts, which go to
+  temporary files and are merged. The files disappear by themselves, even after
+  a crash.
+- **Reading and writing at once:** a query reads the version that was saved when
+  it began. As saved pages are never changed in place, any number of threads can
+  read them while others write. Old pages are used again once nobody reads them.
+- Only the columns that a query uses are read from each row.
 - **Queries inside queries:** one that does not depend on the row around it runs
   once, before the plan is made, so its result can lead to an index. One that
   does depend runs once for each different value. If it looks for a column without
@@ -201,9 +227,11 @@ checks types) to `query`, which uses `plan` (chooses how to read the tables),
 - **No passwords and no encryption.** The server only accepts connections from
   this computer, but every program on it can connect. Use `127.0.0.1` as the
   host; `localhost` may lead to another address.
-- One thread runs all statements, one at a time, so a long query holds up the
-  others. It can be cancelled (Ctrl-C in `psql`).
-- One transaction is open at a time. Meanwhile other connections read the data
+- Queries of different connections run at the same time, and neither wait for
+  changes nor hold them up. Rows are sent while they are found. A query can be
+  cancelled (Ctrl-C in `psql`).
+- Changes run one at a time, and so do the queries inside a transaction. One
+  transaction is open at a time. Meanwhile other connections read the data
   as of the last commit, and their writes (and `BEGIN`) wait up to 10 seconds.
 - Several statements in one message are one transaction, as in PostgreSQL.
   Unlike in PostgreSQL, an error does not end an open transaction: only the
@@ -216,14 +244,19 @@ checks types) to `query`, which uses `plan` (chooses how to read the tables),
 
 ## Limits
 
-- An index or a key covers one column, and `ORDER BY` does not use indexes: it reads all
-  matching rows and sorts them.
+- An index is read in order only if all its columns go in one direction:
+  `ORDER BY a, b DESC` reads `a` in order and sorts the rest.
+- Each query runs on one thread.
+- The server keeps the whole result in memory for queries inside a transaction
+  and for clients that fetch a result in parts.
+- While a slow query reads an old version, the space of deleted and changed rows
+  cannot be used again, so the file may grow.
 - Without an equality in `ON`, a join tries every pair of rows. That is slow for
   large tables.
 - A hash join keeps one of the two tables in memory.
 - Tables are not reordered in a query that has a `LEFT JOIN`.
-- Aggregates read all matching rows, even `COUNT(*)` and `MAX` of an indexed
-  column.
+- Aggregates read all matching rows, even `COUNT(*)`. Only `MIN` and `MAX` of
+  indexed columns do not, if there is no `GROUP BY` and no other aggregate.
 - All groups of a query are kept in memory, and so are all rows that `DISTINCT`,
   `UNION`, `INTERSECT` or `EXCEPT` has to compare, all rows of a query with
   window functions, and those of a `WITH` query that is used several times.

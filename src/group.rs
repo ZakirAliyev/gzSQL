@@ -32,6 +32,12 @@ pub struct Grouping {
 
 impl Grouping {
     /// The expressions in it.
+    pub fn parts(&self) -> impl Iterator<Item = &Bound> {
+        let arguments = self.aggregates.iter().flat_map(|a| &a.argument);
+        self.keys.iter().chain(arguments)
+    }
+
+    /// The same, to change them.
     pub fn parts_mut(&mut self) -> impl Iterator<Item = &mut Bound> {
         let aggregates = self.aggregates.iter_mut();
         let arguments = aggregates.flat_map(|aggregate| &mut aggregate.argument);

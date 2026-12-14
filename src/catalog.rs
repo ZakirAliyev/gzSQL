@@ -1,7 +1,7 @@
 //! The tables and views of a database. (How they are stored is in `codec`.)
 
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::ast::{Column, Default, IndexKind, OnDelete};
 use crate::datetime;
@@ -24,8 +24,9 @@ pub struct Table {
 #[derive(Debug, Clone)]
 pub struct Index {
     pub name: String,
-    /// Position of the indexed column in the table.
-    pub column: usize,
+    /// Positions of the indexed columns in the table. Entries are sorted by the
+    /// first one, then by the second, and so on.
+    pub columns: Vec<usize>,
     pub kind: IndexKind,
     pub(crate) root: PageId,
 }
@@ -53,12 +54,12 @@ pub struct StoredView {
 /// Tables and views share their names and their numbers.
 #[derive(Debug, Clone, std::default::Default)]
 pub struct Catalog {
-    pub tables: BTreeMap<String, Rc<Table>>,
-    pub views: BTreeMap<String, Rc<StoredView>>,
+    pub tables: BTreeMap<String, Arc<Table>>,
+    pub views: BTreeMap<String, Arc<StoredView>>,
 }
 
 impl Catalog {
-    pub fn table(&self, name: &str) -> Result<&Rc<Table>> {
+    pub fn table(&self, name: &str) -> Result<&Arc<Table>> {
         self.tables.get(name).ok_or_else(|| {
             Error::Query(if self.views.contains_key(name) {
                 format!("\"{name}\" is a view, not a table")
@@ -68,7 +69,7 @@ impl Catalog {
         })
     }
 
-    pub fn table_by_id(&self, id: u64) -> Option<(&String, &Rc<Table>)> {
+    pub fn table_by_id(&self, id: u64) -> Option<(&String, &Arc<Table>)> {
         self.tables.iter().find(|(_, table)| table.id == id)
     }
 
@@ -115,7 +116,7 @@ impl Table {
     /// The index that keeps the values of a column unique.
     pub fn unique_index(&self, column: usize) -> Option<&Index> {
         let mut indexes = self.indexes.iter();
-        indexes.find(|i| i.column == column && i.kind != IndexKind::Plain)
+        indexes.find(|i| i.columns == [column] && i.kind != IndexKind::Plain)
     }
 
     /// What column `i` of a new row gets when `value` was given, or none.

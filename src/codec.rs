@@ -8,6 +8,14 @@ use crate::value::{DataType, DecimalSize, Value};
 
 /// Longer text is cut in index keys; the query re-checks the full row anyway.
 const INDEXED_TEXT: usize = 256;
+/// How many columns an index can have.
+pub const MAX_INDEX_COLUMNS: usize = 8;
+
+/// The columns of an index share the room in its keys. This is how much of a
+/// text each gets.
+pub fn text_limit(columns: usize) -> usize {
+    INDEXED_TEXT / columns.max(1)
+}
 
 // ---- index keys ----
 
@@ -21,13 +29,25 @@ pub const MAX_KEY: &[u8] = &[2];
 /// Encodes a value so that comparing the bytes gives the same order as
 /// comparing the values. Both values must have the same type.
 pub fn index_key(value: &Value) -> Vec<u8> {
-    let mut key = MIN_KEY.to_vec();
+    let mut key = Vec::new();
+    put_index_key(&mut key, value, INDEXED_TEXT);
+    key
+}
+
+/// Adds the key of one column, with `limit` bytes of a text. No key is the
+/// beginning of another one, so keys in a row sort by the first, then by the
+/// second, and so on.
+pub fn put_index_key(key: &mut Vec<u8>, value: &Value, limit: usize) {
+    if *value == Value::Null {
+        return key.extend(NULL_KEY);
+    }
+    key.extend(MIN_KEY);
     match value {
-        Value::Null => return NULL_KEY.to_vec(),
+        Value::Null => {}
         // Flipping the sign bit puts negative numbers before positive ones.
         Value::Int(n) | Value::Timestamp(n) => key.extend((n ^ i64::MIN).to_be_bytes()),
         Value::Date(days) => key.extend((days ^ i32::MIN).to_be_bytes()),
-        Value::Decimal(n) => put_key_decimal(&mut key, *n),
+        Value::Decimal(n) => put_key_decimal(key, *n),
         Value::Float(n) => {
             // `+ 0.0` turns -0.0 into 0.0, because the two are equal in SQL.
             let bits = (n + 0.0).to_bits();
@@ -39,16 +59,56 @@ pub fn index_key(value: &Value) -> Vec<u8> {
         Value::Text(s) | Value::Json(s) => {
             // Ends with 0 0, and a real 0 becomes 0 255, so a text always sorts
             // before a longer text that begins with it.
-            put_key_bytes(&mut key, s.as_bytes());
+            put_key_bytes(key, s.as_bytes(), limit);
             key.extend([0, 0]);
         }
         Value::Blob(bytes) => {
-            put_key_bytes(&mut key, bytes);
+            put_key_bytes(key, bytes, limit);
             key.extend([0, 0]);
         }
         Value::Bool(b) => key.push(u8::from(*b)),
     }
-    key
+}
+
+/// Whether only the beginning of a value fits into an index key, so that others
+/// can have the same key.
+pub fn is_cut(value: &Value, limit: usize) -> bool {
+    match value {
+        Value::Text(s) | Value::Json(s) => s.len() > limit,
+        Value::Blob(bytes) => bytes.len() > limit,
+        _ => false,
+    }
+}
+
+/// How long the key of the first column is, if it has this type.
+pub fn first_key_len(key: &[u8], data_type: DataType) -> Result<usize> {
+    let len = match (key.first(), data_type) {
+        (Some(0), _) => Some(1), // NULL
+        (_, DataType::Int | DataType::Timestamp | DataType::Float) => Some(9),
+        (_, DataType::Date) => Some(5),
+        (_, DataType::Bool) => Some(2),
+        (_, DataType::Decimal) => match key.get(1) {
+            Some(1) => Some(2), // zero
+            Some(sign) => {
+                let end = if *sign == 0 { 255 } else { 0 };
+                let digits = key.iter().skip(3);
+                digits.take(50).position(|b| *b == end).map(|n| n + 4)
+            }
+            None => None,
+        },
+        (_, DataType::Text | DataType::Json | DataType::Blob) => {
+            let mut at = 1;
+            loop {
+                match key.get(at..at + 2) {
+                    None => break None,
+                    Some([0, 0]) => break Some(at + 2),
+                    Some([0, _]) => at += 2,
+                    Some(_) => at += 1,
+                }
+            }
+        }
+    };
+    len.filter(|len| *len <= key.len()).ok_or_else(bad_record)
 }
 
 /// The sign, then where the point is, then the digits without the zeros at
@@ -69,8 +129,8 @@ fn put_key_decimal(key: &mut Vec<u8>, n: Decimal) {
     key.extend(bytes.map(|b| if negative { !b } else { b }));
 }
 
-fn put_key_bytes(key: &mut Vec<u8>, bytes: &[u8]) {
-    for byte in bytes.iter().take(INDEXED_TEXT) {
+fn put_key_bytes(key: &mut Vec<u8>, bytes: &[u8], limit: usize) {
+    for byte in bytes.iter().take(limit) {
         key.push(*byte);
         if *byte == 0 {
             key.push(255);
@@ -79,29 +139,36 @@ fn put_key_bytes(key: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// The keys of all texts that begin with `prefix` lie between these two.
-pub fn prefix_keys(prefix: &str) -> (Vec<u8>, Vec<u8>) {
+pub fn prefix_keys(prefix: &str, limit: usize) -> (Vec<u8>, Vec<u8>) {
     let mut lower = MIN_KEY.to_vec();
-    put_key_bytes(&mut lower, prefix.as_bytes());
+    put_key_bytes(&mut lower, prefix.as_bytes(), limit);
     let mut upper = lower.clone();
     upper.push(255); // no text contains this byte
     (lower, upper)
 }
 
-/// Whether equal keys mean equal values; not so if a long text was cut.
-pub fn is_exact(key: &[u8]) -> bool {
-    key.len() < INDEXED_TEXT
+/// The key of some values in an index of `columns` columns, of which these are
+/// the first ones.
+pub fn values_key<'a>(values: impl Iterator<Item = &'a Value>, columns: usize) -> Vec<u8> {
+    let mut key = Vec::new();
+    for value in values {
+        put_index_key(&mut key, value, text_limit(columns));
+    }
+    key
 }
 
-/// An index entry: the value, then the row number to tell equal values apart.
-pub fn entry_key(value: &Value, row_id: u64) -> Vec<u8> {
-    let mut key = index_key(value);
+/// An index entry: the values, then the row number to tell equal values apart.
+pub fn entry_key(index: &Index, row: &[Value], row_id: u64) -> Vec<u8> {
+    let values = index.columns.iter().map(|column| &row[*column]);
+    let mut key = values_key(values, index.columns.len());
     key.extend(row_id.to_be_bytes());
     key
 }
 
-/// The value part of an index entry.
-pub fn entry_value(key: &[u8]) -> &[u8] {
-    &key[..key.len().saturating_sub(8)]
+/// The values of an index entry, and its row number.
+pub fn split_entry(key: &[u8]) -> Result<(&[u8], u64)> {
+    let (values, id) = key.split_at(key.len().saturating_sub(8));
+    Ok((values, decode_id(id)?))
 }
 
 pub fn decode_id(key: &[u8]) -> Result<u64> {
@@ -159,6 +226,20 @@ pub fn put_value(out: &mut Vec<u8>, value: &Value) {
     }
 }
 
+/// Puts the values of a row into `slots`, but only those that are used. The
+/// others keep what they had.
+pub fn decode_used(bytes: &[u8], slots: &mut [Value], used: &[bool]) -> Result<()> {
+    let mut r = Reader { rest: bytes };
+    for (slot, used) in slots.iter_mut().zip(used) {
+        if *used {
+            *slot = r.value()?;
+        } else {
+            r.skip_value()?;
+        }
+    }
+    r.finish()
+}
+
 pub fn decode_row(bytes: &[u8], columns: usize) -> Result<Vec<Value>> {
     let mut r = Reader { rest: bytes };
     let row = (0..columns).map(|_| r.value()).collect::<Result<_>>()?;
@@ -192,7 +273,7 @@ pub fn encode_table(name: &str, table: &Table) -> Vec<u8> {
     put_len(&mut out, table.indexes.len());
     for index in &table.indexes {
         put_text(&mut out, &index.name);
-        put_len(&mut out, index.column);
+        put_len(&mut out, index.columns[0]);
         out.extend(index.root.to_le_bytes());
     }
     // Everything below was added in version 0.7.
@@ -231,6 +312,12 @@ pub fn encode_table(name: &str, table: &Table) -> Vec<u8> {
             OnDelete::Cascade => 1,
             OnDelete::SetNull => 2,
         });
+    }
+    // And this in version 0.10.
+    for index in &table.indexes {
+        let others = &index.columns[1..];
+        put_len(&mut out, others.len());
+        others.iter().for_each(|column| put_len(&mut out, *column));
     }
     out
 }
@@ -297,7 +384,7 @@ fn decode_table(id: u64, bytes: &[u8]) -> Result<(String, Table)> {
     let mut indexes = r.list(|r| {
         Ok(Index {
             name: r.text()?,
-            column: r.u32()? as usize,
+            columns: vec![r.u32()? as usize],
             root: r.u32()?,
             kind: IndexKind::Plain,
         })
@@ -344,9 +431,14 @@ fn decode_table(id: u64, bytes: &[u8]) -> Result<(String, Table)> {
             })
         })?;
     }
+    if !r.rest.is_empty() {
+        for index in &mut indexes {
+            index.columns.extend(r.list(|r| Ok(r.u32()? as usize))?);
+        }
+    }
     r.finish()?;
     let keys = foreign_keys.iter().map(|key| key.column);
-    let mut used = indexes.iter().map(|i| i.column).chain(keys);
+    let mut used = indexes.iter().flat_map(|i| i.columns.clone()).chain(keys);
     if used.any(|column| column >= columns.len()) {
         return Err(bad_record());
     }
@@ -436,6 +528,19 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn skip_value(&mut self) -> Result<()> {
+        let len = match self.byte()? {
+            0 => 0,
+            4 => 1,
+            6 => 4,
+            1 | 2 | 7 => 8,
+            5 => 17,
+            3 | 8 | 9 => self.u32()? as usize,
+            _ => return Err(bad_record()),
+        };
+        self.take(len).map(drop)
+    }
+
     fn finish(&self) -> Result<()> {
         if self.rest.is_empty() {
             Ok(())
@@ -463,7 +568,16 @@ mod tests {
             Value::Blob(vec![0, 255]),
             Value::Json("{}".into()),
         ];
-        assert_eq!(decode_row(&encode_row(&row), row.len()).unwrap(), row);
+        let bytes = encode_row(&row);
+        assert_eq!(decode_row(&bytes, row.len()).unwrap(), row);
+        for wanted in 0..row.len() {
+            let used: Vec<bool> = (0..row.len()).map(|i| i == wanted).collect();
+            let mut slots = vec![Value::Bool(true); row.len()];
+            let mut expected = slots.clone();
+            expected[wanted] = row[wanted].clone();
+            decode_used(&bytes, &mut slots, &used).unwrap();
+            assert_eq!(slots, expected);
+        }
     }
 
     #[test]
@@ -484,7 +598,7 @@ mod tests {
             ],
             indexes: vec![Index {
                 name: "i".into(),
-                column: 1,
+                columns: vec![1, 0],
                 kind: IndexKind::Primary,
                 root: 3,
             }],
@@ -584,7 +698,7 @@ mod tests {
     fn prefix_keys_enclose_exactly_the_texts_with_the_prefix() {
         let long = "x".repeat(300);
         for prefix in ["a", "a\0", "ə", &long] {
-            let (lower, upper) = prefix_keys(prefix);
+            let (lower, upper) = prefix_keys(prefix, text_limit(1));
             let inside = |s: &str| {
                 let key = index_key(&Value::Text(s.into()));
                 lower <= key && key <= upper
@@ -600,7 +714,43 @@ mod tests {
 
     #[test]
     fn the_longest_index_key_fits_in_the_tree() {
-        let key = index_key(&Value::Text("\0".repeat(10_000)));
-        assert!(key.len() + 8 <= crate::btree::MAX_KEY);
+        let long = [
+            Value::Text("\0".repeat(10_000)),
+            Value::Decimal(Decimal::parse(&format!("-{}", "9".repeat(38))).unwrap()),
+        ];
+        for columns in 1..=MAX_INDEX_COLUMNS {
+            for value in &long {
+                let key = values_key((0..columns).map(|_| value), columns);
+                assert!(key.len() + 8 <= crate::btree::MAX_KEY, "{columns}");
+            }
+        }
+    }
+
+    #[test]
+    fn keys_of_several_columns_can_be_taken_apart() {
+        let long = "\0x".repeat(200);
+        for text in [
+            "0", "7", "-7", "100", "-0.05", "0.5", "a", "a\0", "\0\0", "", &long,
+        ] {
+            let decimal = Decimal::parse(text).map(Value::Decimal);
+            let values = [
+                decimal.unwrap_or(Value::Null),
+                Value::Text(text.into()),
+                Value::Blob(text.into()),
+                Value::Int(-1),
+                Value::Bool(true),
+                Value::Date(5),
+                Value::Float(0.5),
+            ];
+            for value in &values {
+                let mut key = Vec::new();
+                put_index_key(&mut key, value, 100);
+                let len = key.len();
+                let data_type = value.data_type().unwrap_or(DataType::Decimal);
+                key.extend(values_key(values.iter(), 2));
+                assert_eq!(first_key_len(&key, data_type).unwrap(), len, "{value:?}");
+                assert!(first_key_len(&key[..len - 1], data_type).is_err());
+            }
+        }
     }
 }

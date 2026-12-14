@@ -38,6 +38,13 @@ pub struct ColumnDef {
     pub references: Option<Reference>,
 }
 
+/// `PRIMARY KEY (a, b)` or `UNIQUE (a, b)` in CREATE TABLE.
+#[derive(Debug, PartialEq)]
+pub struct KeyDef {
+    pub kind: IndexKind,
+    pub columns: Vec<String>,
+}
+
 /// `REFERENCES users (id) ON DELETE CASCADE`
 #[derive(Debug, PartialEq)]
 pub struct Reference {
@@ -78,12 +85,13 @@ pub enum Statement {
     CreateTable {
         name: String,
         columns: Vec<ColumnDef>,
+        keys: Vec<KeyDef>,
         if_not_exists: bool,
     },
     CreateIndex {
         name: String,
         table: String,
-        column: String,
+        columns: Vec<String>,
         unique: bool,
         if_not_exists: bool,
     },

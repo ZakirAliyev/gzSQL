@@ -2,8 +2,6 @@
 
 mod common;
 
-use std::io;
-
 use gzsql::disk::Disk;
 use gzsql::engine::{Database, Output};
 use gzsql::error::Error;
@@ -300,23 +298,8 @@ fn automatic_index_names_are_free() {
 /// Dropped and rewritten tables must give their pages back.
 #[test]
 fn space_of_dropped_tables_is_used_again() {
-    let disk = std::rc::Rc::new(std::cell::RefCell::new(MemoryDisk::default()));
-    struct Shared(std::rc::Rc<std::cell::RefCell<MemoryDisk>>);
-    impl Disk for Shared {
-        fn len(&self) -> io::Result<u64> {
-            self.0.borrow().len()
-        }
-        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-            self.0.borrow_mut().read_at(offset, buf)
-        }
-        fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-            self.0.borrow_mut().write_at(offset, data)
-        }
-        fn sync(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut db = Database::with_disk(Box::new(Shared(disk.clone())), 50).unwrap();
+    let disk = MemoryDisk::default();
+    let mut db = Database::with_disk(Box::new(disk.clone()), 50).unwrap();
     let large = "x".repeat(20_000);
     let rows: Vec<String> = (0..500).map(|i| format!("({i}, 'text {i}')")).collect();
     let insert = format!("INSERT INTO t VALUES {}, (-1, '{large}')", rows.join(","));
@@ -332,7 +315,7 @@ fn space_of_dropped_tables_is_used_again() {
                 "DROP TABLE t",
             ],
         );
-        sizes.push(disk.borrow().0.len());
+        sizes.push(disk.len().unwrap());
     }
     assert!(sizes[11] <= sizes[2], "{sizes:?}");
 }
@@ -341,7 +324,7 @@ fn space_of_dropped_tables_is_used_again() {
 #[test]
 fn opens_files_of_version_0_6() {
     let bytes = include_bytes!("files/version-0.6.gzsql");
-    let mut db = Database::with_disk(Box::new(MemoryDisk(bytes.to_vec())), 100).unwrap();
+    let mut db = Database::with_disk(Box::new(MemoryDisk::with(bytes)), 100).unwrap();
     db.check().unwrap();
     let all = "SELECT * FROM users";
     let rows = ["1 Aysel 9.5 true", "2 Murad NULL false", "2 Leyla 7.0 NULL"];
@@ -364,7 +347,7 @@ fn opens_files_of_version_0_6() {
 #[test]
 fn opens_files_of_version_0_7() {
     let bytes = include_bytes!("files/version-0.7.gzsql");
-    let mut db = Database::with_disk(Box::new(MemoryDisk(bytes.to_vec())), 100).unwrap();
+    let mut db = Database::with_disk(Box::new(MemoryDisk::with(bytes)), 100).unwrap();
     db.check().unwrap();
     run(
         &mut db,

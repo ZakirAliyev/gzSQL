@@ -7,7 +7,7 @@ use crate::ast::{IndexKind, OnDelete};
 use crate::btree::{self, Cursor};
 use crate::catalog::{Catalog, Index, Table, convert};
 use crate::codec::{
-    decode_id, decode_row, encode_row, entry_key, entry_value, index_key, is_exact,
+    decode_id, decode_row, encode_row, entry_key, is_cut, split_entry, text_limit, values_key,
 };
 use crate::error::{Error, Result};
 use crate::exec::read_row;
@@ -98,11 +98,11 @@ impl<'a> Changes<'a> {
         table.next_row += 1;
         btree::insert(pager, &mut table.root, &id.to_be_bytes(), &encode_row(&row))?;
         for index in &mut table.indexes {
-            let key = entry_key(&row[index.column], id);
+            let key = entry_key(index, &row, id);
             btree::insert(pager, &mut index.root, &key, &[])?;
         }
         for index in &table.indexes {
-            check_unique(pager, name, table, index, &row[index.column], id)?;
+            check_unique(pager, name, table, index, &row, id)?;
         }
         self.note_needed(name, &row, None)?;
         Ok(row)
@@ -128,15 +128,15 @@ impl<'a> Changes<'a> {
         btree::insert(pager, &mut table.root, &id.to_be_bytes(), &encode_row(&new))?;
         let mut unique = Vec::new();
         for (i, index) in table.indexes.iter_mut().enumerate() {
-            let old_key = entry_key(&old[index.column], id);
-            let new_key = entry_key(&new[index.column], id);
+            let old_key = entry_key(index, old, id);
+            let new_key = entry_key(index, &new, id);
             if old_key != new_key {
                 delete_entry(pager, index, &old_key)?;
                 btree::insert(pager, &mut index.root, &new_key, &[])?;
             }
             // Not only if the keys differ: the end of a long text is not in
             // its key.
-            let is_new = old[index.column] != new[index.column];
+            let is_new = index.columns.iter().any(|i| old[*i] != new[*i]);
             if index.kind != IndexKind::Plain && is_new {
                 unique.push((name.to_string(), i, id));
             }
@@ -171,7 +171,7 @@ impl<'a> Changes<'a> {
                 let row = decode_row(&row, table.columns.len())?;
                 btree::delete(pager, &mut table.root, &id.to_be_bytes())?;
                 for index in &mut table.indexes {
-                    let key = entry_key(&row[index.column], id);
+                    let key = entry_key(index, &row, id);
                     delete_entry(pager, index, &key)?;
                 }
                 for (lost, column) in lost.iter_mut().zip(&columns) {
@@ -227,7 +227,7 @@ impl<'a> Changes<'a> {
                 continue;
             };
             let row = decode_row(&row, table.columns.len())?;
-            check_unique(pager, name, table, index, &row[index.column], *id)?;
+            check_unique(pager, name, table, index, &row, *id)?;
         }
         for ((name, i), values) in &self.needed {
             let table = self.current(name)?;
@@ -298,12 +298,12 @@ fn find_rows(
     if values.is_empty() {
         return Ok(ids);
     }
-    if let Some(index) = table.indexes.iter().find(|i| i.column == column) {
+    if let Some(index) = table.indexes.iter().find(|i| i.columns[0] == column) {
         for value in values.values() {
             if ids.len() >= max {
                 break;
             }
-            ids.extend(find_value(pager, table, index, value, max - ids.len())?);
+            ids.extend(find_values(pager, table, index, &[value], max - ids.len())?);
         }
         return Ok(ids);
     }
@@ -319,29 +319,35 @@ fn find_rows(
     Ok(ids)
 }
 
-/// The rows, at most `max`, that have exactly this value, from an index.
-fn find_value(
+/// The rows, at most `max`, that have exactly these values in the first columns
+/// of an index.
+fn find_values(
     pager: &mut Pager,
     table: &Table,
     index: &Index,
-    value: &Value,
+    values: &[&Value],
     max: usize,
 ) -> Result<Vec<u64>> {
     let mut ids = Vec::new();
-    let wanted = index_key(value);
+    let columns = index.columns.len();
+    let wanted = values_key(values.iter().copied(), columns);
+    // Long texts with the same beginning have the same key.
+    let limit = text_limit(columns);
+    let is_exact = !values.iter().any(|value| is_cut(value, limit - 1));
     let mut cursor = Cursor::seek(pager, index.root, &wanted)?;
     while ids.len() < max
         && let Some((key, _)) = cursor.next(pager)?
+        && key.starts_with(&wanted)
     {
-        let found = entry_value(&key);
-        if found != wanted {
-            break;
+        let (_, id) = split_entry(&key)?;
+        if !is_exact {
+            let row = read_row(pager, table, id)?;
+            let mut pairs = index.columns.iter().zip(values);
+            if pairs.any(|(column, value)| row[*column] != **value) {
+                continue;
+            }
         }
-        let id = decode_id(&key[found.len()..])?;
-        // Long texts with the same beginning have the same key.
-        if is_exact(found) || read_row(pager, table, id)?[index.column] == *value {
-            ids.push(id);
-        }
+        ids.push(id);
     }
     Ok(ids)
 }
@@ -352,31 +358,39 @@ fn has_value(pager: &mut Pager, table: &Table, column: usize, value: &Value) -> 
             "a foreign key refers to a column that is not unique".into(),
         ));
     };
-    Ok(!find_value(pager, table, index, value, 1)?.is_empty())
+    Ok(!find_values(pager, table, index, &[value], 1)?.is_empty())
 }
 
-/// Fails if the index must be unique and another row than `id` has the value.
+/// Fails if the index must be unique and another row than `id` has the same
+/// values as `row`.
 pub fn check_unique(
     pager: &mut Pager,
     table_name: &str,
     table: &Table,
     index: &Index,
-    value: &Value,
+    row: &[Value],
     id: u64,
 ) -> Result<()> {
-    if index.kind == IndexKind::Plain || *value == Value::Null {
+    let values: Vec<&Value> = index.columns.iter().map(|column| &row[*column]).collect();
+    if index.kind == IndexKind::Plain || values.contains(&&Value::Null) {
         return Ok(());
     }
-    let mut found = find_value(pager, table, index, value, 2)?;
+    let mut found = find_values(pager, table, index, &values, 2)?;
     found.retain(|other| *other != id);
     if found.is_empty() {
         return Ok(());
     }
-    Err(Error::NotUnique(format!(
+    Err(not_unique(table_name, table, index, row))
+}
+
+pub fn not_unique(table_name: &str, table: &Table, index: &Index, row: &[Value]) -> Error {
+    let names = index.columns.iter().map(|i| table.columns[*i].name.clone());
+    let values = index.columns.iter().map(|i| shorten(&row[*i]));
+    Error::NotUnique(format!(
         "\"{table_name}\" already has a row with {} = {}",
-        table.columns[index.column].name,
-        shorten(value)
-    )))
+        names.collect::<Vec<_>>().join(", "),
+        values.collect::<Vec<_>>().join(", ")
+    ))
 }
 
 /// Checks that every foreign key of a table finds its row.

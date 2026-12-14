@@ -6,6 +6,7 @@ use crate::ast::{NewRows, QueryBody, SelectItem, Statement};
 use crate::bind::Binder;
 use crate::catalog::{Catalog, column_index};
 use crate::error::Result;
+use crate::query::Columns;
 use crate::value::DataType;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,14 +109,15 @@ pub fn describe(
         | Statement::Commit
         | Statement::Rollback => None,
     };
-    let typed = |columns: Vec<(String, Option<DataType>)>| {
-        // A bare NULL has no type; TEXT is as good as any.
-        let columns = columns.into_iter();
-        let columns = columns.map(|(name, t)| (name, t.unwrap_or(DataType::Text)));
-        columns.collect()
-    };
     Ok(Description {
         parameters: binder.parameters.unwrap_or_default(),
-        columns: columns.map(typed),
+        columns: columns.as_ref().map(typed),
     })
+}
+
+/// A bare NULL has no type; TEXT is as good as any.
+pub fn typed(columns: &Columns) -> Vec<(String, DataType)> {
+    let columns = columns.iter();
+    let columns = columns.map(|(name, t)| (name.clone(), t.unwrap_or(DataType::Text)));
+    columns.collect()
 }

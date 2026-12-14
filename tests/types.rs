@@ -2,7 +2,7 @@
 
 mod common;
 
-use gzsql::engine::{Database, Output, View};
+use gzsql::engine::{Database, Output};
 use gzsql::error::Error;
 use gzsql::parser::parse;
 use gzsql::value::Value;
@@ -21,7 +21,7 @@ fn database(statements: &[&str]) -> Database {
 /// advance are the real ones.
 fn query(db: &mut Database, sql: &str) -> Vec<String> {
     let statement = parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).unwrap();
-    let described = db.describe(&statement, &[], View::Latest);
+    let described = db.describe(&statement, &[]);
     let described = described
         .unwrap_or_else(|e| panic!("{sql}: {e}"))
         .columns

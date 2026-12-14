@@ -3,20 +3,20 @@
 //! ORDER BY and LIMIT, or are combined by UNION and the like.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
-use crate::ast::{CompareOp, SetOp};
+use crate::ast::{AggregateFunction, CompareOp, SetOp};
 use crate::btree;
-use crate::codec::encode_row;
+use crate::codec::{encode_row, is_cut, put_index_key};
 use crate::error::{Error, Result};
 use crate::exec::{self, ValueRows};
 use crate::expr::{Bound, BoundSuffix, Nested, NoQueries, Queries};
 use crate::group::{Grouping, Groups, distinct_key};
 use crate::pager::Pager;
-use crate::plan::{self, Access, Condition, Method, Source, SourceKind, Step};
+use crate::plan::{self, Access, Condition, Method, Source, SourceKind, Step, Wish};
+use crate::sort::Sorter;
 use crate::value::{DataType, Value};
 use crate::window::{self, Window};
 
@@ -175,24 +175,23 @@ pub fn run(
     if limit == 0 {
         return Ok(());
     }
-    let mut result = Collector {
-        order: &order,
-        limit,
-        offset,
-        rows: Vec::new(),
-        seen: 0,
-        emit,
-    };
+    let mut result = Collector::new(pager, &order, limit, offset, emit);
     match body {
         Body::Select(mut select) => {
-            let mut steps = select.prepare(pager, !outer.is_empty())?;
-            if !outer.is_empty() {
+            let needed = limit.saturating_add(offset);
+            let mut way = select.prepare(pager, !outer.is_empty(), &order, needed)?;
+            if let Way::Rows(plan) = &mut way
+                && !outer.is_empty()
+            {
                 query.runs.set(query.runs.get() + 1);
                 if query.runs.get() > 1 {
-                    query.use_temporary_indexes(pager, &select.sources, &mut steps)?;
+                    query.use_temporary_indexes(pager, &select.sources, &mut plan.steps)?;
                 }
             }
-            select.run(pager, &steps, &mut result)?;
+            if let Way::Rows(plan) = &way {
+                result.come_sorted_by(plan);
+            }
+            select.run(pager, &way, &order, &mut result)?;
         }
         Body::Combined { first, rest } => combine(pager, &first, &rest, &mut result)?,
     }
@@ -285,9 +284,24 @@ impl Query {
     ) -> Result<()> {
         let deeper = format!("{indent}  ");
         let mut plan = self.plan.filled(outer);
+        let mut is_sorted = plan.order.is_empty();
+        let mut is_grouped = true;
         match &mut plan.body {
             Body::Select(select) => {
-                let steps = select.prepare(pager, !outer.is_empty())?;
+                let needed = plan.limit.unwrap_or(usize::MAX);
+                let needed = needed.saturating_add(plan.offset);
+                let steps = match select.prepare(pager, !outer.is_empty(), &plan.order, needed)? {
+                    Way::Rows(found) => {
+                        is_sorted = found.presorted == plan.order.len();
+                        found.steps
+                    }
+                    Way::Ends(ends) => {
+                        // Each reads one end of an index, with the same tables.
+                        lines.push(format!("{indent}first or last row of each:"));
+                        is_grouped = false;
+                        ends.into_iter().flat_map(|end| end.plan.steps).collect()
+                    }
+                };
                 if steps.is_empty() {
                     lines.push(format!("{indent}one row"));
                 }
@@ -305,7 +319,7 @@ impl Query {
                     query.query.explain(pager, &outer, &deeper, shown, lines)?;
                 }
                 let others = [
-                    (select.grouping.is_some(), "group"),
+                    (select.grouping.is_some() && is_grouped, "group"),
                     (!select.windows.is_empty(), "window functions"),
                     (select.distinct, "distinct"),
                 ];
@@ -323,7 +337,7 @@ impl Query {
                 }
             }
         }
-        if !plan.order.is_empty() {
+        if !is_sorted {
             lines.push(format!("{indent}sort"));
         }
         Ok(())
@@ -355,8 +369,11 @@ impl Nested {
         let plan = self.query.plan.filled(&outer);
         let mut rows = match plan.body {
             Body::Select(mut select) => {
-                let steps = select.prepare(pager, false)?;
-                let rows = steps.last().map_or(1.0, |step| step.rows);
+                let way = select.prepare(pager, false, &[], usize::MAX)?;
+                let Way::Rows(found) = way else {
+                    return Ok(1.0);
+                };
+                let rows = found.steps.last().map_or(1.0, |step| step.rows);
                 match select.grouping {
                     Some(grouping) if grouping.keys.is_empty() => 1.0,
                     Some(_) => (rows * 0.1).max(1.0), // a guess
@@ -486,8 +503,15 @@ impl Plan {
 
 impl Select {
     /// Decides how to run it. `is_repeated` tells that the same query runs
-    /// again with other values from outside.
-    fn prepare(&mut self, pager: &mut Pager, is_repeated: bool) -> Result<Vec<Step>> {
+    /// again with other values from outside. Of the result in the given order,
+    /// only the first `needed` rows count.
+    fn prepare(
+        &mut self,
+        pager: &mut Pager,
+        is_repeated: bool,
+        order: &[(Bound, bool)],
+        needed: usize,
+    ) -> Result<Way> {
         let left_on = self.left_on.iter_mut().flatten().flatten();
         for condition in self.conditions.iter_mut().chain(left_on) {
             settle(pager, condition)?;
@@ -532,13 +556,129 @@ impl Select {
             *keep = false;
         }
 
+        if self.grouping.is_some() {
+            let plan = self.plan(pager, None)?;
+            return self.ends(pager, is_repeated, plan);
+        }
+        // Only the first columns help, up to the first real expression.
+        let columns = order.iter().map_while(|(expr, descending)| match expr {
+            Bound::Column(i) => Some((*i, *descending)),
+            _ => None,
+        });
+        let columns: Vec<(usize, bool)> = columns.collect();
+        let wish = Wish {
+            has_more: columns.len() < order.len(),
+            // How many are equal, and left out by DISTINCT, is not known.
+            rows: if self.distinct || needed == usize::MAX {
+                f64::INFINITY
+            } else {
+                needed as f64
+            },
+            columns,
+            is_repeated,
+        };
+        let is_useful = self.windows.is_empty() && !wish.columns.is_empty();
+        let plan = self.plan(pager, is_useful.then_some(&wish))?;
+        Ok(Way::Rows(plan))
+    }
+
+    fn plan(&self, pager: &mut Pager, wish: Option<&Wish>) -> Result<plan::Plan> {
         let list = |conditions: &[Bound]| Condition::list(conditions, &self.sources);
         let left_on = self.left_on.iter().map(|on| on.as_deref().map(list));
         let left_on: Vec<_> = left_on.collect();
-        plan::plan(pager, &self.sources, &left_on, &list(&self.conditions))
+        let filter = list(&self.conditions);
+        plan::plan(pager, &self.sources, &left_on, &filter, wish)
     }
 
-    fn run(&self, pager: &mut Pager, steps: &[Step], result: &mut Collector) -> Result<()> {
+    /// `SELECT MIN(a), MAX(b)` without GROUP BY needs only the ends of indexes
+    /// on `a` and `b`, if there are such.
+    fn ends(&self, pager: &mut Pager, is_repeated: bool, usual: plan::Plan) -> Result<Way> {
+        let aggregates = match &self.grouping {
+            Some(grouping) if grouping.keys.is_empty() => &grouping.aggregates[..],
+            _ => &[],
+        };
+        let mut ends = Vec::new();
+        let mut cost = 0.0;
+        for aggregate in aggregates {
+            let (AggregateFunction::Min | AggregateFunction::Max, Some(Bound::Column(column))) =
+                (aggregate.function, &aggregate.argument)
+            else {
+                return Ok(Way::Rows(usual));
+            };
+            let wish = Wish {
+                columns: vec![(*column, aggregate.function == AggregateFunction::Max)],
+                has_more: false,
+                rows: 1.0,
+                is_repeated,
+            };
+            // As if it were SELECT a ... WHERE a IS NOT NULL ORDER BY a LIMIT 1.
+            let mut select = Select {
+                grouping: None,
+                having: None,
+                windows: Vec::new(),
+                distinct: false,
+                output: vec![Bound::Column(*column)],
+                ..self.clone()
+            };
+            select.conditions.push(Bound::IsNull {
+                expr: Box::new(Bound::Column(*column)),
+                negated: true,
+            });
+            let plan = select.plan(pager, Some(&wish))?;
+            cost += plan.cost;
+            if plan.presorted == 0 || cost >= usual.cost {
+                return Ok(Way::Rows(usual));
+            }
+            let order = vec![(Bound::Column(*column), wish.columns[0].1)];
+            ends.push(End {
+                select,
+                order,
+                plan,
+            });
+        }
+        Ok(if ends.is_empty() {
+            Way::Rows(usual)
+        } else {
+            Way::Ends(ends)
+        })
+    }
+
+    /// Which columns of the long row any expression reads. `order` is how the
+    /// result will be sorted.
+    fn used_columns(&self, order: &[(Bound, bool)]) -> Vec<bool> {
+        let width = self.sources.iter().map(Source::width).sum();
+        let mut used = vec![false; width];
+        let mut add = |expr: &Bound| {
+            expr.visit_columns(&mut |i| {
+                // Behind the long row are the results of window functions.
+                if let Some(used) = used.get_mut(i) {
+                    *used = true;
+                }
+            });
+        };
+        self.conditions.iter().for_each(&mut add);
+        self.left_on.iter().flatten().flatten().for_each(&mut add);
+        if let Some(grouping) = &self.grouping {
+            // Everything after it reads the grouped rows.
+            grouping.parts().for_each(&mut add);
+        } else {
+            self.windows
+                .iter()
+                .flat_map(Window::parts)
+                .for_each(&mut add);
+            self.output.iter().for_each(&mut add);
+            order.iter().for_each(|(expr, _)| add(expr));
+        }
+        used
+    }
+
+    fn run(
+        &self,
+        pager: &mut Pager,
+        way: &Way,
+        order: &[(Bound, bool)],
+        result: &mut Collector,
+    ) -> Result<()> {
         let Select {
             sources,
             grouping,
@@ -559,16 +699,26 @@ impl Select {
             result.add(pager, row, values)
         };
 
+        let used = self.used_columns(order);
         // The window functions need all rows at once.
         let mut waiting: Vec<Row> = Vec::new();
+        let steps = match way {
+            Way::Rows(plan) => &plan.steps[..],
+            Way::Ends(_) => &[],
+        };
         if let Some(grouping) = grouping {
-            let mut groups = Groups::new(grouping);
-            exec::run(pager, sources, steps, &mut |pager, row| {
-                groups.add(pager, row)?;
-                Ok(ControlFlow::Continue(()))
-            })?;
-            for row in groups.finish() {
-                let row = row?;
+            let rows: Vec<Row> = if let Way::Ends(ends) = way {
+                let ends = ends.iter().map(|end| end.find(pager));
+                vec![ends.collect::<Result<Row>>()?]
+            } else {
+                let mut groups = Groups::new(grouping);
+                exec::run(pager, sources, steps, &used, &mut |pager, row| {
+                    groups.add(pager, row)?;
+                    Ok(ControlFlow::Continue(()))
+                })?;
+                groups.finish().collect::<Result<_>>()?
+            };
+            for row in rows {
                 if let Some(having) = having
                     && !having.matches(&row, pager)?
                 {
@@ -581,12 +731,12 @@ impl Select {
                 }
             }
         } else if !windows.is_empty() {
-            exec::run(pager, sources, steps, &mut |_, row| {
+            exec::run(pager, sources, steps, &used, &mut |_, row| {
                 waiting.push(row.to_vec());
                 Ok(ControlFlow::Continue(()))
             })?;
         } else {
-            exec::run(pager, sources, steps, &mut finish)?;
+            exec::run(pager, sources, steps, &used, &mut finish)?;
         }
         window::add_results(pager, windows, &mut waiting)?;
         for row in waiting {
@@ -595,6 +745,41 @@ impl Select {
             }
         }
         Ok(())
+    }
+}
+
+/// How a SELECT finds its rows.
+enum Way {
+    Rows(plan::Plan),
+    /// One row, with the smallest or largest value of some columns.
+    Ends(Vec<End>),
+}
+
+/// The search for one of them.
+struct End {
+    select: Select,
+    order: Vec<(Bound, bool)>,
+    plan: plan::Plan,
+}
+
+impl End {
+    fn find(&self, pager: &mut Pager) -> Result<Value> {
+        let mut found = Value::Null;
+        let mut emit = |_: &mut Pager, mut row: Row| {
+            found = row.swap_remove(0);
+            Ok(ControlFlow::Break(()))
+        };
+        let mut result = Collector::new(pager, &self.order, 1, 0, &mut emit);
+        result.come_sorted_by(&self.plan);
+        let (sources, steps) = (&self.select.sources, &self.plan.steps);
+        let used = self.select.used_columns(&self.order);
+        exec::run(pager, sources, steps, &used, &mut |pager, row| {
+            let values = self.select.output.iter().map(|expr| expr.eval(row, pager));
+            let values = values.collect::<Result<Row>>()?;
+            result.add(pager, row, values)
+        })?;
+        result.finish(pager)?;
+        Ok(found)
     }
 }
 
@@ -725,89 +910,127 @@ impl Branch {
 
 // ---- ORDER BY and LIMIT ----
 
-/// Puts the result in order and cuts it to its limit. Without ORDER BY, rows
-/// are passed on at once.
+/// Puts the result in order and cuts it to its limit. Rows that are in order
+/// already, or need none, are passed on at once.
 struct Collector<'a> {
     order: &'a [(Bound, bool)],
+    descending: Vec<bool>,
+    /// The rows come sorted by this many of the values in `order`, but of
+    /// texts only the first `text_limit` bytes count.
+    presorted: usize,
+    text_limit: usize,
+    /// What the rows in `sorter` have in common if `presorted` is not 0.
+    group: Vec<u8>,
+    /// Rows that wait for others.
+    sorter: Sorter,
     limit: usize,
     offset: usize,
-    /// Those that wait to be sorted: the values to sort by, and the row.
-    rows: Vec<(Vec<Value>, Row)>,
-    /// How many came so far, without ORDER BY.
+    /// How many rows had their final place so far.
     seen: usize,
     emit: &'a mut Emit<'a>,
 }
 
-impl Collector<'_> {
+impl<'a> Collector<'a> {
+    fn new(
+        pager: &Pager,
+        order: &'a [(Bound, bool)],
+        limit: usize,
+        offset: usize,
+        emit: &'a mut Emit<'a>,
+    ) -> Collector<'a> {
+        let descending: Vec<bool> = order.iter().map(|(_, descending)| *descending).collect();
+        let wanted = limit.saturating_add(offset);
+        Collector {
+            order,
+            presorted: 0,
+            text_limit: 0,
+            group: Vec::new(),
+            sorter: Sorter::new(&descending, wanted, pager.sort_memory()),
+            descending,
+            limit,
+            offset,
+            seen: 0,
+            emit,
+        }
+    }
+
+    fn come_sorted_by(&mut self, plan: &plan::Plan) {
+        self.presorted = plan.presorted;
+        self.text_limit = plan.text_limit;
+    }
+
     /// For a row that is its own result.
     fn add_row(&mut self, pager: &mut Pager, row: Row) -> Result<ControlFlow<()>> {
         if self.order.is_empty() {
-            return self.add(pager, &[], row);
+            return self.pass_on(pager, row);
         }
         self.add(pager, &row.clone(), row)
     }
 
     /// `row` is what ORDER BY refers to, `values` the result.
     fn add(&mut self, pager: &mut Pager, row: &[Value], values: Row) -> Result<ControlFlow<()>> {
-        // How many rows can end up in the result or before it.
-        let needed = self.limit.saturating_add(self.offset);
         if self.order.is_empty() {
-            self.seen += 1;
-            if self.seen > self.offset && (self.emit)(pager, values)?.is_break() {
-                return Ok(ControlFlow::Break(()));
-            }
-            return Ok(if self.seen >= needed {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            });
+            return self.pass_on(pager, values);
         }
         let keys = self.order.iter().map(|(expr, _)| expr.eval(row, pager));
-        self.rows.push((keys.collect::<Result<_>>()?, values));
-        if self.rows.len() >= needed.saturating_mul(2).saturating_add(1000) {
-            // Drop what cannot win any more, so LIMIT 10 never holds a whole table.
-            self.sort();
-            self.rows.truncate(needed);
+        let keys = keys.collect::<Result<Row>>()?;
+        if self.presorted > 0 {
+            let mut group = Vec::new();
+            // Behind a text that was cut, the order of the others says nothing.
+            let mut is_exact = true;
+            for key in &keys[..self.presorted] {
+                put_index_key(&mut group, key, self.text_limit);
+                if is_cut(key, self.text_limit - 1) {
+                    is_exact = false;
+                    break;
+                }
+            }
+            if group != self.group {
+                if self.pass_on_sorted(pager)?.is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+                self.group = group;
+            }
+            if is_exact && self.presorted == self.order.len() {
+                return self.pass_on(pager, values);
+            }
+        }
+        self.sorter.add(pager, keys, values)?;
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Takes the next row of the result in its final order.
+    fn pass_on(&mut self, pager: &mut Pager, values: Row) -> Result<ControlFlow<()>> {
+        self.seen += 1;
+        if self.seen > self.offset && (self.emit)(pager, values)?.is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+        Ok(if self.seen >= self.limit.saturating_add(self.offset) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// Does the same with all that wait.
+    fn pass_on_sorted(&mut self, pager: &mut Pager) -> Result<ControlFlow<()>> {
+        if self.sorter.is_empty() {
+            return Ok(ControlFlow::Continue(()));
+        }
+        // How many rows can still end up in the result or before it.
+        let wanted = self.limit.saturating_add(self.offset) - self.seen;
+        let next = Sorter::new(&self.descending, wanted, pager.sort_memory());
+        let mut sorted = std::mem::replace(&mut self.sorter, next).finish(pager)?;
+        while let Some((_, values)) = sorted.next(pager)? {
+            if self.pass_on(pager, values)?.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
         }
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Rows that are equal stay in the order they were found.
-    fn sort(&mut self) {
-        let order = self.order;
-        self.rows
-            .sort_by(|(a, _), (b, _)| compare_keys(a, b, order));
-    }
-
     fn finish(mut self, pager: &mut Pager) -> Result<()> {
-        self.sort();
-        for (_, row) in self.rows.into_iter().skip(self.offset).take(self.limit) {
-            if (self.emit)(pager, row)?.is_break() {
-                break;
-            }
-        }
+        let _ = self.pass_on_sorted(pager)?;
         Ok(())
     }
-}
-
-/// Compares the values that two rows are sorted by.
-pub fn compare_keys(a: &[Value], b: &[Value], order: &[(Bound, bool)]) -> Ordering {
-    for ((a, b), (_, descending)) in a.iter().zip(b).zip(order) {
-        let ordering = sort_order(a, b);
-        if ordering.is_ne() {
-            return if *descending {
-                ordering.reverse()
-            } else {
-                ordering
-            };
-        }
-    }
-    Ordering::Equal
-}
-
-/// NULL sorts as the smallest value.
-fn sort_order(a: &Value, b: &Value) -> Ordering {
-    let is_value = |v: &Value| *v != Value::Null;
-    a.compare(b)
-        .unwrap_or_else(|| is_value(a).cmp(&is_value(b)))
 }

@@ -1,6 +1,6 @@
 [package]
 name = "gzsql"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 description = "A small SQL database written from scratch, with no dependencies"
 license = "MIT"
@@ -12,3 +12,7 @@ readme = "README.md"
 # The crash test replays thousands of databases; unoptimized it takes a minute.
 [profile.test]
 opt-level = 2
+
+[[bench]]
+name = "speed"
+harness = false

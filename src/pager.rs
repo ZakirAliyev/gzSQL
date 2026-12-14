@@ -4,7 +4,10 @@
 //!
 //! A saved page is never changed in place. A changed page is written to a free
 //! place ("copy on write"), and only then does the header switch to the new
-//! version. A crash before the switch leaves the old version untouched.
+//! version. A crash before the switch leaves the old version untouched. For the
+//! same reason other threads can go on reading a saved version (a `Version`)
+//! while this one makes the next: its pages are not used again until the last
+//! reader is done.
 //!
 //! ```text
 //! page 0, 1  two copies of the header: magic, commit number, page count,
@@ -15,11 +18,11 @@
 //! All numbers are little-endian. The CRC also covers the page number, so a
 //! page that landed in the wrong place is noticed too.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::cache::Cache;
 use crate::disk::Disk;
 use crate::error::{Error, Result};
 
@@ -59,16 +62,85 @@ const EMPTY: Header = Header {
     free_list: NONE,
 };
 
-struct Frame {
-    page: Rc<Page>,
-    /// Not written to the file yet.
-    dirty: bool,
-    /// Read since the evictor last passed by.
+/// The file and the pages of it in memory, shared by all threads.
+struct Store {
+    disk: Box<dyn Disk>,
+    cache: Cache,
+    /// How many `Version`s there are of each commit.
+    versions: Mutex<BTreeMap<u64, usize>>,
+    /// How many bytes of rows a sort may keep in memory.
+    sort_memory: AtomicUsize,
+}
+
+const SORT_MEMORY: usize = 64 << 20;
+
+impl Store {
+    fn versions(&self) -> MutexGuard<'_, BTreeMap<u64, usize>> {
+        // Nothing can panic halfway through a change.
+        self.versions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self, id: PageId, page: &Arc<Page>) -> Result<()> {
+        write_page(&*self.disk, id, page)?;
+        self.cache.put(id, page.clone());
+        Ok(())
+    }
+}
+
+/// The database as it was after some commit. Its pages stay until it is
+/// dropped.
+pub struct Version {
+    store: Arc<Store>,
+    header: Header,
+}
+
+impl Version {
+    /// A pager that can only read. Setting `cancelled` stops it.
+    pub fn reader(self: &Arc<Version>, cancelled: Arc<AtomicBool>) -> Pager {
+        let mut pager = Pager::new(self.store.clone(), RECENT_PAGES, 0);
+        pager.header = self.header;
+        pager.page_count = self.header.page_count;
+        pager.cancelled = cancelled;
+        pager.version = Some(self.clone());
+        pager
+    }
+
+    pub fn catalog_root(&self) -> PageId {
+        self.header.catalog_root
+    }
+
+    /// Grows with every commit.
+    pub fn number(&self) -> u64 {
+        self.header.commit
+    }
+}
+
+impl Drop for Version {
+    fn drop(&mut self) {
+        let mut versions = self.store.versions();
+        if let Some(count) = versions.get_mut(&self.header.commit) {
+            *count -= 1;
+            if *count == 0 {
+                versions.remove(&self.header.commit);
+            }
+        }
+    }
+}
+
+/// How many pages a pager keeps at hand for itself, without any lock.
+const RECENT_PAGES: usize = 256;
+
+/// A page that is not written to the file yet.
+struct Unsaved {
+    page: Arc<Page>,
+    /// Changed since the evictor last passed by.
     used: bool,
 }
 
 pub struct Pager {
-    disk: Box<dyn Disk>,
+    store: Arc<Store>,
+    /// Set if it only reads this version.
+    version: Option<Arc<Version>>,
     /// The last committed state.
     header: Header,
     page_count: u32,
@@ -77,6 +149,9 @@ pub struct Pager {
     free: Vec<PageId>,
     /// Pages the last commit still needs; free once the next one succeeds.
     freed: Vec<PageId>,
+    /// Pages freed by earlier commits, with the number of the commit. Versions
+    /// before it may still need them.
+    kept: VecDeque<(u64, Vec<PageId>)>,
     /// Pages allocated by this statement; these may be changed in place.
     fresh: HashSet<PageId>,
     /// Pages allocated by earlier statements of this transaction. They are
@@ -87,10 +162,12 @@ pub struct Pager {
     /// Pages that hold the committed free list itself.
     free_list_pages: Vec<PageId>,
 
-    frames: HashMap<PageId, Frame>,
-    /// Eviction order; holds every key of `frames` exactly once.
+    unsaved: HashMap<PageId, Unsaved>,
+    /// Eviction order; holds every key of `unsaved`.
     queue: VecDeque<PageId>,
-    capacity: usize,
+    max_unsaved: usize,
+    /// The newest content of some pages; page `id` can only be at one place.
+    recent: Vec<Option<(PageId, Arc<Page>)>>,
     pages_read: u64,
 
     /// Set from another thread to stop the running statement.
@@ -100,27 +177,65 @@ pub struct Pager {
 }
 
 impl Pager {
+    /// Keeps up to `cache_pages` pages in memory, and as many again of those
+    /// that are changed but not saved.
     pub fn open(disk: Box<dyn Disk>, cache_pages: usize) -> Result<Pager> {
-        let mut pager = Pager {
+        let store = Store {
             disk,
+            cache: Cache::new(cache_pages),
+            versions: Mutex::default(),
+            sort_memory: AtomicUsize::new(SORT_MEMORY),
+        };
+        let recent = RECENT_PAGES.min(cache_pages.max(1));
+        let mut pager = Pager::new(Arc::new(store), recent, cache_pages.max(1));
+        pager.load_header()?;
+        pager.load_free_list()?;
+        Ok(pager)
+    }
+
+    fn new(store: Arc<Store>, recent: usize, max_unsaved: usize) -> Pager {
+        Pager {
+            store,
+            version: None,
             header: EMPTY,
             page_count: EMPTY.page_count,
             free: Vec::new(),
             freed: Vec::new(),
+            kept: VecDeque::new(),
             fresh: HashSet::new(),
             earlier: HashSet::new(),
             released: Vec::new(),
             free_list_pages: Vec::new(),
-            frames: HashMap::new(),
+            unsaved: HashMap::new(),
             queue: VecDeque::new(),
-            capacity: cache_pages.max(1),
+            max_unsaved,
+            recent: vec![None; recent],
             pages_read: 0,
             cancelled: Arc::default(),
             broken: false,
-        };
-        pager.load_header()?;
-        pager.load_free_list()?;
-        Ok(pager)
+        }
+    }
+
+    /// The last committed state, for other threads to read.
+    pub fn version(&self) -> Arc<Version> {
+        *self.store.versions().entry(self.header.commit).or_insert(0) += 1;
+        Arc::new(Version {
+            store: self.store.clone(),
+            header: self.header,
+        })
+    }
+
+    pub fn sort_memory(&self) -> usize {
+        self.store.sort_memory.load(Ordering::Relaxed)
+    }
+
+    pub fn set_sort_memory(&self, bytes: usize) {
+        self.store.sort_memory.store(bytes, Ordering::Relaxed);
+    }
+
+    /// The number of the last commit.
+    pub fn commit_number(&self) -> u64 {
+        self.header.commit
     }
 
     pub fn catalog_root(&self) -> PageId {
@@ -147,37 +262,51 @@ impl Pager {
         }
     }
 
-    pub fn read(&mut self, id: PageId) -> Result<Rc<Page>> {
+    pub fn read(&mut self, id: PageId) -> Result<Arc<Page>> {
         self.check_cancelled()?;
         self.pages_read += 1;
-        if let Some(frame) = self.frames.get_mut(&id) {
-            frame.used = true;
-            return Ok(frame.page.clone());
+        let place = id as usize % self.recent.len();
+        if let Some((found, page)) = &self.recent[place]
+            && *found == id
+        {
+            return Ok(page.clone());
         }
+        let page = match self.unsaved.get(&id) {
+            Some(unsaved) => unsaved.page.clone(),
+            None => self.read_saved(id)?,
+        };
+        self.recent[place] = Some((id, page.clone()));
+        Ok(page)
+    }
+
+    fn read_saved(&self, id: PageId) -> Result<Arc<Page>> {
         if id < FIRST_PAGE || id >= self.page_count {
             return Err(Error::Corrupt(format!("page {id} does not exist")));
         }
+        if let Some(page) = self.store.cache.get(id) {
+            return Ok(page);
+        }
         let mut page = [0; PAGE_SIZE];
-        self.disk.read_at(offset(id), &mut page)?;
+        self.store.disk.read_at(offset(id), &mut page)?;
         if get_u32(&page, 0) != page_crc(id, &page) {
             return Err(Error::Corrupt(format!("bad checksum in page {id}")));
         }
-        let page = Rc::new(page);
-        self.cache(id, page.clone(), false)?;
+        let page = Arc::new(page);
+        self.store.cache.put(id, page.clone());
         Ok(page)
     }
 
     /// Stores a new page.
     pub fn add(&mut self, page: Page) -> Result<PageId> {
         let id = self.allocate()?;
-        self.cache(id, Rc::new(page), true)?;
+        self.put(id, page)?;
         Ok(id)
     }
 
     /// Stores a new version of page `id` and returns where it now lives.
     pub fn replace(&mut self, id: PageId, page: Page) -> Result<PageId> {
         if self.fresh.contains(&id) {
-            self.cache(id, Rc::new(page), true)?;
+            self.put(id, page)?;
             return Ok(id);
         }
         self.release(id);
@@ -195,15 +324,16 @@ impl Pager {
 
     /// Makes a page that was never committed free again.
     fn recycle(&mut self, id: PageId) {
-        if let Some(frame) = self.frames.get_mut(&id) {
-            frame.dirty = false; // nobody will read it, so do not write it
-        }
+        self.unsaved.remove(&id); // nobody will read it, so do not write it
         self.free.push(id);
     }
 
     /// The failed commit may in fact be on disk, using pages that look free
     /// from here. So even writing to free pages must stop.
     fn check_not_broken(&self) -> Result<()> {
+        if self.version.is_some() {
+            return Err(Error::Query("this copy can only be read".into()));
+        }
         if self.broken {
             return Err(Error::Query(
                 "an earlier write failed; reopen the database".into(),
@@ -214,6 +344,9 @@ impl Pager {
 
     fn allocate(&mut self) -> Result<PageId> {
         self.check_not_broken()?;
+        if self.free.is_empty() {
+            self.reclaim();
+        }
         let id = match self.free.pop() {
             Some(id) => id,
             None => {
@@ -228,41 +361,56 @@ impl Pager {
         Ok(id)
     }
 
-    // ---- cache ----
+    /// Frees the pages that no version needs any more.
+    fn reclaim(&mut self) {
+        if self.kept.is_empty() {
+            return;
+        }
+        let oldest = self.store.versions().keys().next().copied();
+        while let Some((commit, pages)) = self
+            .kept
+            .pop_front_if(|(commit, _)| oldest.is_none_or(|oldest| oldest >= *commit))
+        {
+            debug_assert!(commit <= self.header.commit);
+            self.free.extend(pages);
+        }
+    }
 
-    fn cache(&mut self, id: PageId, page: Rc<Page>, dirty: bool) -> Result<()> {
+    /// Remembers the new content of a page until it is written to the file.
+    fn put(&mut self, id: PageId, page: Page) -> Result<()> {
+        let page = Arc::new(page);
+        let place = id as usize % self.recent.len();
+        self.recent[place] = Some((id, page.clone()));
         let used = true;
-        let frame = Frame { page, dirty, used };
-        if self.frames.insert(id, frame).is_none() {
+        if self.unsaved.insert(id, Unsaved { page, used }).is_none() {
             self.queue.push_back(id);
         }
-        while self.frames.len() > self.capacity {
-            self.evict_one()?;
+        while self.unsaved.len() > self.max_unsaved {
+            self.write_one()?;
         }
         Ok(())
     }
 
-    /// "Second chance": a page used since the last visit goes to the back of
-    /// the queue, the first unused one leaves.
-    fn evict_one(&mut self) -> Result<()> {
+    /// Makes room by writing a page early. A page changed since the last visit
+    /// goes to the back of the queue, the first other one is written.
+    ///
+    /// This is safe before the commit: no saved version uses this place in the
+    /// file.
+    fn write_one(&mut self) -> Result<()> {
         while let Some(id) = self.queue.pop_front() {
-            let Some(frame) = self.frames.get_mut(&id) else {
+            let Some(unsaved) = self.unsaved.get_mut(&id) else {
                 continue;
             };
-            if frame.used {
-                frame.used = false;
+            if unsaved.used {
+                unsaved.used = false;
                 self.queue.push_back(id);
                 continue;
             }
-            // Writing before the commit is safe: the old version does not use
-            // this place in the file.
-            if frame.dirty
-                && let Err(e) = write_page(&mut *self.disk, id, &frame.page)
-            {
+            if let Err(e) = self.store.write(id, &unsaved.page) {
                 self.queue.push_back(id); // an earlier statement may need it
                 return Err(e);
             }
-            self.frames.remove(&id);
+            self.unsaved.remove(&id);
             break;
         }
         Ok(())
@@ -296,11 +444,12 @@ impl Pager {
         self.check_not_broken()?;
         self.finish_statement();
         let free_list_pages = self.write_free_list()?;
-        self.write_dirty_pages()?;
+        self.write_unsaved()?;
         // A page that was allocated and released again was never written. If it
         // is the last one, the file would look cut short.
-        if self.disk.len()? < offset(self.page_count) {
-            write_page(&mut *self.disk, self.page_count - 1, &[0; PAGE_SIZE])?;
+        let disk = &*self.store.disk;
+        if disk.len()? < offset(self.page_count) {
+            write_page(disk, self.page_count - 1, &[0; PAGE_SIZE])?;
         }
 
         let header = Header {
@@ -312,17 +461,19 @@ impl Pager {
         self.broken = true; // until everything below has worked
         // This sync also covers copy 1 of the previous header, so one good
         // header exists while copy 0 is being overwritten.
-        self.disk.sync()?;
-        self.disk.write_at(offset(0), &encode_header(&header))?;
-        self.disk.sync()?;
+        disk.sync()?;
+        disk.write_at(offset(0), &encode_header(&header))?;
+        disk.sync()?;
         // The change is now permanent. Copy 1 only guards against damage to
         // copy 0, so it can reach the disk later.
-        let second = self.disk.write_at(offset(1), &encode_header(&header));
+        let second = disk.write_at(offset(1), &encode_header(&header));
         self.broken = second.is_err();
 
         self.header = header;
         self.free_list_pages = free_list_pages;
-        self.free.append(&mut self.freed);
+        self.kept
+            .push_back((header.commit, std::mem::take(&mut self.freed)));
+        self.reclaim();
         self.fresh.clear();
         self.earlier.clear();
         Ok(())
@@ -336,20 +487,18 @@ impl Pager {
         self.free.extend(self.fresh.drain());
         self.free.extend(self.earlier.drain());
         self.free.retain(|id| *id < self.header.page_count);
-        self.frames.clear();
+        self.unsaved.clear();
         self.queue.clear();
     }
 
-    fn write_dirty_pages(&mut self) -> Result<()> {
-        let dirty = self.frames.iter().filter(|(_, f)| f.dirty);
-        let mut ids: Vec<PageId> = dirty.map(|(id, _)| *id).collect();
-        ids.sort_unstable(); // in file order, which disks like
-        for id in ids {
-            if let Some(frame) = self.frames.get_mut(&id) {
-                write_page(&mut *self.disk, id, &frame.page)?;
-                frame.dirty = false;
-            }
+    fn write_unsaved(&mut self) -> Result<()> {
+        let mut pages: Vec<_> = self.unsaved.iter().collect();
+        pages.sort_unstable_by_key(|(id, _)| **id); // in file order, which disks like
+        for (id, unsaved) in pages {
+            self.store.write(*id, &unsaved.page)?;
         }
+        self.unsaved.clear();
+        self.queue.clear();
         Ok(())
     }
 
@@ -358,12 +507,15 @@ impl Pager {
     /// Saves which pages are free after this commit; returns the pages used.
     fn write_free_list(&mut self) -> Result<Vec<PageId>> {
         self.freed.extend_from_slice(&self.free_list_pages);
+        let kept: Vec<PageId> = self.kept.iter().flat_map(|(_, ids)| ids).copied().collect();
         let mut pages = Vec::new();
         // Taking a page for the list may shorten the list, so count each time.
-        while pages.len() * FREE_IDS_PER_PAGE < self.free.len() + self.freed.len() {
+        while pages.len() * FREE_IDS_PER_PAGE < self.free.len() + self.freed.len() + kept.len() {
             pages.push(self.allocate()?);
         }
-        let ids: Vec<PageId> = self.free.iter().chain(&self.freed).copied().collect();
+        // When the file is opened again, no version of it is being read.
+        let ids = self.free.iter().chain(&self.freed).chain(&kept);
+        let ids: Vec<PageId> = ids.copied().collect();
         let mut chunks = ids.chunks(FREE_IDS_PER_PAGE);
         for (i, id) in pages.iter().enumerate() {
             let chunk = chunks.next().unwrap_or(&[]);
@@ -372,7 +524,7 @@ impl Pager {
             for (j, free_id) in chunk.iter().enumerate() {
                 put_u32(&mut page, FREE_IDS_AT + j * 4, *free_id);
             }
-            self.cache(*id, Rc::new(page), true)?;
+            self.put(*id, page)?;
         }
         Ok(pages)
     }
@@ -399,11 +551,12 @@ impl Pager {
     // ---- header ----
 
     fn load_header(&mut self) -> Result<()> {
-        let len = self.disk.len()?;
+        let disk = &*self.store.disk;
+        let len = disk.len()?;
         // Enough to hold both headers, zero-filled where the file is shorter.
         let mut start = vec![0; 2 * PAGE_SIZE];
         let present = len.min(start.len() as u64) as usize;
-        self.disk.read_at(0, &mut start[..present])?;
+        disk.read_at(0, &mut start[..present])?;
 
         if start.starts_with(OLD_MAGIC) {
             return Err(Error::Query(
@@ -430,9 +583,8 @@ impl Pager {
         // Fix one copy at a time, so that a crash here cannot lose both.
         for (i, copy) in copies.iter().enumerate() {
             if *copy != Some(header) {
-                self.disk
-                    .write_at(offset(i as PageId), &encode_header(&header))?;
-                self.disk.sync()?;
+                disk.write_at(offset(i as PageId), &encode_header(&header))?;
+                disk.sync()?;
             }
         }
         self.header = header;
@@ -503,7 +655,7 @@ fn offset(id: PageId) -> u64 {
     u64::from(id) * PAGE_SIZE as u64
 }
 
-fn write_page(disk: &mut dyn Disk, id: PageId, page: &Page) -> Result<()> {
+fn write_page(disk: &dyn Disk, id: PageId, page: &Page) -> Result<()> {
     let mut bytes = *page;
     put_u32(&mut bytes, 0, page_crc(id, page));
     disk.write_at(offset(id), &bytes)?;
@@ -517,15 +669,29 @@ fn page_crc(id: PageId, page: &Page) -> u32 {
 /// CRC-32 (the one used by gzip and PNG) of several pieces, as if joined.
 fn crc32(pieces: &[&[u8]]) -> u32 {
     let mut crc = u32::MAX;
-    for byte in pieces.iter().copied().flatten() {
-        crc = (crc >> 8) ^ CRC_TABLE[usize::from(crc as u8 ^ byte)];
+    for piece in pieces {
+        // Eight bytes at a time: each table tells what a byte does that many
+        // places before the end of them.
+        let (chunks, rest) = piece.as_chunks::<8>();
+        for chunk in chunks {
+            let [a, b, c, d, e, f, g, h] = *chunk;
+            let [a, b, c, d] = (crc ^ u32::from_le_bytes([a, b, c, d])).to_le_bytes();
+            crc = [h, g, f, e, d, c, b, a]
+                .iter()
+                .zip(&CRC_TABLES)
+                .fold(0, |crc, (byte, table)| crc ^ table[usize::from(*byte)]);
+        }
+        for byte in rest {
+            crc = (crc >> 8) ^ CRC_TABLES[0][usize::from(crc as u8 ^ byte)];
+        }
     }
     !crc
 }
 
-/// The effect of each possible byte, worked out by the compiler.
-static CRC_TABLE: [u32; 256] = {
-    let mut table = [0; 256];
+/// The effect of each possible byte, and of the same followed by one to seven
+/// zeros; worked out by the compiler.
+static CRC_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut crc = i as u32;
@@ -534,10 +700,20 @@ static CRC_TABLE: [u32; 256] = {
             crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut zeros = 1;
+    while zeros < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let before = tables[zeros - 1][i];
+            tables[zeros][i] = (before >> 8) ^ tables[0][(before & 0xFF) as usize];
+            i += 1;
+        }
+        zeros += 1;
+    }
+    tables
 };
 
 #[cfg(test)]
@@ -545,7 +721,8 @@ impl Pager {
     /// Every page that is neither in use by the trees nor lost.
     pub fn spare_pages(&self) -> usize {
         let free = self.free.len() + self.freed.len() + self.released.len();
-        free + self.free_list_pages.len() + FIRST_PAGE as usize
+        let kept: usize = self.kept.iter().map(|(_, ids)| ids.len()).sum();
+        free + kept + self.free_list_pages.len() + FIRST_PAGE as usize
     }
 
     pub fn page_count(&self) -> usize {
@@ -560,6 +737,8 @@ mod tests {
     #[test]
     fn crc_matches_the_standard_check_value() {
         assert_eq!(crc32(&[b"1234", b"56789"]), 0xCBF4_3926);
+        assert_eq!(crc32(&[b"123456789"]), 0xCBF4_3926);
+        assert_eq!(crc32(&[&[0xFF; 32]]), 0xFF6C_AB0B);
     }
 
     #[test]

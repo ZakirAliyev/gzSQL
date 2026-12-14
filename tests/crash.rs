@@ -1,8 +1,7 @@
 //! Cuts the power at every moment of a workload and checks what is left.
 
-use std::cell::RefCell;
 use std::io;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use gzsql::disk::Disk;
 use gzsql::engine::{Database, Output};
@@ -24,7 +23,13 @@ struct State {
 
 /// A disk in memory that remembers everything done to it.
 #[derive(Clone, Default)]
-struct SimDisk(Rc<RefCell<State>>);
+struct SimDisk(Arc<Mutex<State>>);
+
+impl SimDisk {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap()
+    }
+}
 
 impl State {
     fn step(&mut self) -> io::Result<()> {
@@ -44,17 +49,17 @@ fn write(bytes: &mut Vec<u8>, at: usize, data: &[u8]) {
 
 impl Disk for SimDisk {
     fn len(&self) -> io::Result<u64> {
-        Ok(self.0.borrow().bytes.len() as u64)
+        Ok(self.state().bytes.len() as u64)
     }
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let state = self.0.borrow();
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let state = self.state();
         let at = offset as usize;
         let data = state.bytes.get(at..at + buf.len());
         buf.copy_from_slice(data.ok_or(io::ErrorKind::UnexpectedEof)?);
         Ok(())
     }
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-        let mut state = self.0.borrow_mut();
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let mut state = self.state();
         state.step()?;
         write(&mut state.bytes, offset as usize, data);
         state
@@ -62,8 +67,8 @@ impl Disk for SimDisk {
             .push(Op::Write(offset as usize, data.to_vec()));
         Ok(())
     }
-    fn sync(&mut self) -> io::Result<()> {
-        let mut state = self.0.borrow_mut();
+    fn sync(&self) -> io::Result<()> {
+        let mut state = self.state();
         state.step()?;
         state.history.push(Op::Sync);
         Ok(())
@@ -99,6 +104,7 @@ fn steps() -> Vec<Vec<String>> {
             "CREATE TABLE other (a INT)",
             "COMMIT",
         ]),
+        step(&["CREATE INDEX several ON t (s, n)"]),
         step(&["DELETE FROM t WHERE n = 12"]),
         step(&["ALTER TABLE t ADD id SERIAL PRIMARY KEY"]),
         step(&["UPDATE t SET id = id + 1"]),
@@ -133,12 +139,12 @@ fn steps() -> Vec<Vec<String>> {
         step(&[
             "BEGIN",
             "CREATE TABLE parent (id INT PRIMARY KEY)",
-            "CREATE TABLE child (p INT REFERENCES parent ON DELETE CASCADE)",
+            "CREATE TABLE child (p INT REFERENCES parent ON DELETE CASCADE, n INT, UNIQUE (p, n))",
             "CREATE VIEW v AS SELECT COUNT(*) AS n FROM child",
             "INSERT INTO parent VALUES (1), (2), (3)",
             "COMMIT",
         ]),
-        step(&["INSERT INTO child SELECT id FROM parent"]),
+        step(&["INSERT INTO child SELECT id, id FROM parent"]),
         // One statement that changes two tables.
         step(&["DELETE FROM parent WHERE id < 3"]),
         step(&["DROP VIEW v"]),
@@ -167,7 +173,7 @@ fn dump(db: &mut Database) -> Vec<String> {
         lines.push(format!("{name} {:?}", table.columns));
         lines.push(format!("{:?}", table.foreign_keys));
         let indexes = table.indexes.iter();
-        lines.extend(indexes.map(|i| format!("{} {} {:?}", i.name, i.column, i.kind)));
+        lines.extend(indexes.map(|i| format!("{} {:?} {:?}", i.name, i.columns, i.kind)));
         let Output::Rows { rows, .. } = db.execute(&format!("SELECT * FROM {name}")).unwrap()
         else {
             panic!("no rows")
@@ -198,10 +204,10 @@ fn a_power_cut_at_any_moment_keeps_every_confirmed_step() {
         .iter()
         .map(|step| {
             run(&mut db, step).unwrap();
-            disk.0.borrow().history.len()
+            disk.state().history.len()
         })
         .collect();
-    let history = disk.0.borrow().history.clone();
+    let history = disk.state().history.clone();
 
     let mut seed = 7_u64;
     let mut random = move |limit: usize| {
@@ -234,7 +240,7 @@ fn a_power_cut_at_any_moment_keeps_every_confirmed_step() {
                 }
             }
             let disk = SimDisk::default();
-            disk.0.borrow_mut().bytes = bytes;
+            disk.state().bytes = bytes;
 
             let mut db = open(&disk);
             let found = dump(&mut db);
@@ -268,10 +274,10 @@ fn a_failed_write_leaves_the_database_consistent() {
             for step in &steps[..i] {
                 run(&mut db, step).unwrap();
             }
-            disk.0.borrow_mut().fail_after = Some(fail_after);
+            disk.state().fail_after = Some(fail_after);
             let result = run(&mut db, &steps[i]);
-            let reached_the_end = disk.0.borrow().fail_after != Some(0);
-            disk.0.borrow_mut().fail_after = None;
+            let reached_the_end = disk.state().fail_after != Some(0);
+            disk.state().fail_after = None;
             if db.in_transaction() {
                 db.execute("ROLLBACK").unwrap();
             }

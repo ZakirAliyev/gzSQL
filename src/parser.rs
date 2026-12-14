@@ -3,8 +3,9 @@
 
 use crate::ast::{
     AggregateFunction, ColumnDef, ColumnName, CompareOp, DefaultDef, Edge, Expr, Frame, From,
-    IndexKind, Join, MathOp, NewRows, OnDelete, OrderBy, Query, QueryBody, Reference, Select,
-    SelectItem, SetOp, Statement, Suffix, TableChange, TableName, Window, WindowFunction, With,
+    IndexKind, Join, KeyDef, MathOp, NewRows, OnDelete, OrderBy, Query, QueryBody, Reference,
+    Select, SelectItem, SetOp, Statement, Suffix, TableChange, TableName, Window, WindowFunction,
+    With,
 };
 use crate::datetime::Part;
 use crate::decimal::Decimal;
@@ -175,7 +176,28 @@ impl<'a> Parser<'a> {
         let name = self.name()?;
         self.expect(Token::LParen, "(")?;
         let mut columns: Vec<ColumnDef> = Vec::new();
+        let mut keys = Vec::new();
         loop {
+            // PRIMARY KEY and UNIQUE may stand on their own for several columns.
+            let is_primary = self.peek_word(0, "primary") && self.peek_word(1, "key");
+            let is_unique = self.peek_word(0, "unique")
+                && self.tokens.get(self.pos + 1) == Some(&Token::LParen);
+            if is_primary || is_unique {
+                self.pos += if is_primary { 2 } else { 1 };
+                let kind = if is_primary {
+                    IndexKind::Primary
+                } else {
+                    IndexKind::Unique
+                };
+                self.expect(Token::LParen, "(")?;
+                let columns = self.comma_list(Self::name)?;
+                self.expect(Token::RParen, ")")?;
+                keys.push(KeyDef { kind, columns });
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+                continue;
+            }
             // FOREIGN KEY may stand on its own, after its column.
             if self.peek_word(0, "foreign") && self.peek_word(1, "key") {
                 self.pos += 2;
@@ -201,9 +223,13 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RParen, ")")?;
+        if columns.is_empty() {
+            return Err(Error::Syntax("a table needs a column".into()));
+        }
         Ok(Statement::CreateTable {
             name,
             columns,
+            keys,
             if_not_exists,
         })
     }
@@ -260,15 +286,6 @@ impl<'a> Parser<'a> {
     }
 
     fn column_def(&mut self) -> Result<ColumnDef> {
-        // Other databases allow `PRIMARY KEY (a, b)` after the columns.
-        if (self.peek_word(0, "primary") && self.peek_word(1, "key"))
-            || (self.peek_word(0, "unique")
-                && self.tokens.get(self.pos + 1) == Some(&Token::LParen))
-        {
-            return Err(Error::Syntax(
-                "write PRIMARY KEY or UNIQUE after the type of its column".into(),
-            ));
-        }
         let name = self.name()?;
         let serial = self.eat_word("serial");
         let (data_type, size) = if serial {
@@ -437,12 +454,12 @@ impl<'a> Parser<'a> {
         self.expect_word("on")?;
         let table = self.name()?;
         self.expect(Token::LParen, "(")?;
-        let column = self.name()?;
+        let columns = self.comma_list(Self::name)?;
         self.expect(Token::RParen, ")")?;
         Ok(Statement::CreateIndex {
             name,
             table,
-            column,
+            columns,
             unique,
             if_not_exists,
         })
@@ -1493,8 +1510,6 @@ mod tests {
             "ALTER TABLE t RENAME a b",
             "CREATE TABLE IF EXISTS t (a INT)",
             "CREATE TABLE t (a INT PRIMARY)",
-            "CREATE TABLE t (a INT, PRIMARY KEY (a))",
-            "CREATE TABLE t (a INT, UNIQUE (a))",
             "CREATE TABLE t (a SERIAL DEFAULT 5)",
             "CREATE TABLE t (a INT DEFAULT 5 DEFAULT 6)",
             "CREATE UNIQUE TABLE t (a INT)",
@@ -1544,7 +1559,12 @@ mod tests {
             "CREATE TABLE t ()",
             "CREATE TABLE t (a DAY)",
             "CREATE TABLE select (a INT)",
-            "CREATE INDEX i ON t (a, b)",
+            "CREATE INDEX i ON t (a, )",
+            "CREATE INDEX i ON t ()",
+            "CREATE TABLE t (PRIMARY KEY (a))",
+            "CREATE TABLE t (a INT, PRIMARY KEY a)",
+            "CREATE TABLE t (a INT, PRIMARY KEY ())",
+            "CREATE TABLE t (a INT, UNIQUE (a, b)",
             "CREATE INDEX i (a)",
             "INSERT INTO t VALUES (1,)",
             "SELECT a b FROM t",

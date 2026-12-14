@@ -3,31 +3,40 @@
 #![allow(dead_code)] // no test uses all of it
 
 use std::io;
+use std::sync::{Arc, Mutex};
 
 use gzsql::disk::Disk;
-use gzsql::engine::{Database, Output, View};
+use gzsql::engine::{Database, Output};
 use gzsql::parser::parse;
 use gzsql::value::Value;
 
-#[derive(Default)]
-pub struct MemoryDisk(pub Vec<u8>);
+/// A copy is the same disk.
+#[derive(Clone, Default)]
+pub struct MemoryDisk(Arc<Mutex<Vec<u8>>>);
+
+impl MemoryDisk {
+    pub fn with(bytes: &[u8]) -> MemoryDisk {
+        MemoryDisk(Arc::new(Mutex::new(bytes.to_vec())))
+    }
+}
 
 impl Disk for MemoryDisk {
     fn len(&self) -> io::Result<u64> {
-        Ok(self.0.len() as u64)
+        Ok(self.0.lock().unwrap().len() as u64)
     }
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let at = offset as usize;
-        buf.copy_from_slice(&self.0[at..at + buf.len()]);
+        buf.copy_from_slice(&self.0.lock().unwrap()[at..at + buf.len()]);
         Ok(())
     }
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-        let at = offset as usize;
-        self.0.resize(self.0.len().max(at + data.len()), 0);
-        self.0[at..at + data.len()].copy_from_slice(data);
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let (at, mut bytes) = (offset as usize, self.0.lock().unwrap());
+        let len = bytes.len().max(at + data.len());
+        bytes.resize(len, 0);
+        bytes[at..at + data.len()].copy_from_slice(data);
         Ok(())
     }
-    fn sync(&mut self) -> io::Result<()> {
+    fn sync(&self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -43,7 +52,7 @@ pub fn database(statements: &[&str]) -> Database {
 /// The result as text, one line per row.
 pub fn query(db: &mut Database, sql: &str) -> Vec<String> {
     let statement = parse(sql).unwrap().unwrap();
-    let described = db.describe(&statement, &[], View::Latest).unwrap();
+    let described = db.describe(&statement, &[]).unwrap();
     let described = described.columns.unwrap();
     match db.execute(sql) {
         Ok(Output::Rows { rows, columns }) => rows

@@ -1,11 +1,14 @@
 //! Lets many clients use one database.
 //!
-//! One thread owns the database and runs the statements one at a time. Each
-//! connection has its own thread (see `connection`), which talks to the client
-//! and sends statements to the database thread.
+//! Each connection has its own thread (see `connection`), which talks to the
+//! client and runs its queries on a `Snapshot`, the data as of the last commit.
+//! So queries wait neither for each other nor for changes.
 //!
-//! There is one transaction at a time. While a connection has one open, the
-//! others can read the data as of the last commit, but must wait to write.
+//! One more thread owns the database and makes all changes, one statement at a
+//! time. The connections send it their other statements, and also the queries
+//! inside a transaction, because only this thread sees what is not saved yet.
+//! There is one transaction at a time; meanwhile other connections must wait to
+//! change anything.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -19,7 +22,7 @@ use std::time::{Duration, Instant};
 use crate::ast::Statement;
 use crate::connection;
 use crate::describe::Description;
-use crate::engine::{Database, Output, View};
+use crate::engine::{Collected, Database, Output, Receiver as RowReceiver, Snapshot};
 use crate::error::{Error, Result};
 use crate::value::DataType;
 
@@ -47,11 +50,13 @@ pub fn serve(db: Database, listener: TcpListener) -> Result<()> {
     let shared = Arc::new(Shared {
         running: Mutex::new(None),
         cancel_flag: db.cancel_flag(),
-        secrets: Mutex::new(HashMap::new()),
+        clients: Mutex::new(HashMap::new()),
+        snapshot: Mutex::new(Arc::new(db.snapshot())),
     });
     let for_connections = shared.clone();
     thread::spawn(move || accept(&listener, &jobs, &for_connections));
     Worker {
+        shown: db.commit_number(),
         db,
         shared,
         owner: None,
@@ -89,11 +94,21 @@ fn accept(listener: &TcpListener, jobs: &Sender<Job>, shared: &Arc<Shared>) {
 // ---- what connections use ----
 
 struct Shared {
-    /// Whose statement is running now.
+    /// Whose statement the database thread is running now.
     running: Mutex<Option<ConnectionId>>,
+    /// Stops that statement.
     cancel_flag: Arc<AtomicBool>,
-    /// Open connections. Only who knows the secret may cancel a statement.
-    secrets: Mutex<HashMap<ConnectionId, u32>>,
+    clients: Mutex<HashMap<ConnectionId, Client>>,
+    /// The data as of the last commit.
+    snapshot: Mutex<Arc<Snapshot>>,
+}
+
+/// An open connection.
+struct Client {
+    /// Only who knows it may cancel a statement.
+    secret: u32,
+    /// Stops the query that its own thread is running.
+    query: Option<Arc<AtomicBool>>,
 }
 
 /// A panic in another thread does not make these simple values wrong.
@@ -103,15 +118,27 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Shared {
     fn register(&self, id: ConnectionId) -> Option<u32> {
-        let mut secrets = lock(&self.secrets);
-        if secrets.len() >= MAX_CONNECTIONS || secrets.contains_key(&id) {
+        let mut clients = lock(&self.clients);
+        if clients.len() >= MAX_CONNECTIONS || clients.contains_key(&id) {
             return None;
         }
         // The standard library seeds its hash maps from the system's random
         // numbers; this borrows one.
         let secret = RandomState::new().build_hasher().finish() as u32;
-        secrets.insert(id, secret);
+        clients.insert(
+            id,
+            Client {
+                secret,
+                query: None,
+            },
+        );
         Some(secret)
+    }
+
+    fn set_query(&self, id: ConnectionId, cancel: Option<Arc<AtomicBool>>) {
+        if let Some(client) = lock(&self.clients).get_mut(&id) {
+            client.query = cancel;
+        }
     }
 }
 
@@ -127,18 +154,41 @@ pub struct Link {
 pub struct Finished {
     pub result: Result<Output>,
     /// The columns, if the statement returns rows.
-    pub columns: Option<Vec<(String, DataType)>>,
+    pub columns: Columns,
     /// Whether this connection has a transaction open now.
     pub in_transaction: bool,
 }
 
 impl Link {
+    /// Runs a statement on the database thread.
     pub fn execute(&self, statement: Statement) -> Result<Finished> {
         let (reply, answer) = channel();
         self.send(Work::Run(statement, reply))?;
         answer.recv().map_err(|_| stopped())
     }
 
+    /// The data as of the last commit, which includes everything that this
+    /// connection has saved.
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        lock(&self.shared.snapshot).clone()
+    }
+
+    /// Runs a query on the thread that calls it.
+    pub fn query(
+        &self,
+        snapshot: &Snapshot,
+        statement: &Statement,
+        receiver: &mut dyn RowReceiver,
+    ) -> Result<()> {
+        // A new flag each time, so that a late cancel cannot hit the next one.
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.shared.set_query(self.id, Some(cancel.clone()));
+        let result = snapshot.query(statement, cancel, receiver);
+        self.shared.set_query(self.id, None);
+        result
+    }
+
+    /// Describes a statement as it looks inside the open transaction.
     pub fn describe(
         &self,
         statement: Statement,
@@ -151,8 +201,13 @@ impl Link {
 
     /// Stops the statement that connection `id` is running, if any.
     pub fn cancel(&self, id: ConnectionId, secret: u32) {
-        if lock(&self.shared.secrets).get(&id) != Some(&secret) {
-            return;
+        match lock(&self.shared.clients).get(&id) {
+            Some(client) if client.secret == secret => {
+                if let Some(query) = &client.query {
+                    return query.store(true, Ordering::Relaxed);
+                }
+            }
+            _ => return,
         }
         // The lock is held so that the flag cannot hit the next statement.
         let running = lock(&self.shared.running);
@@ -169,7 +224,7 @@ impl Link {
 
 impl Drop for Link {
     fn drop(&mut self) {
-        lock(&self.shared.secrets).remove(&self.id);
+        lock(&self.shared.clients).remove(&self.id);
         let _ = self.send(Work::Disconnect);
     }
 }
@@ -208,6 +263,8 @@ struct Worker {
     shared: Arc<Shared>,
     /// The connection that has the transaction open.
     owner: Option<ConnectionId>,
+    /// The number of the commit in `Shared::snapshot`.
+    shown: u64,
     waiting: VecDeque<Waiting>,
 }
 
@@ -247,8 +304,7 @@ impl Worker {
                 }
             }
             Work::Describe(statement, declared, reply) => {
-                let view = self.view(from);
-                let _ = reply.send(self.db.describe(&statement, &declared, view));
+                let _ = reply.send(self.db.describe(&statement, &declared));
             }
             Work::Disconnect => {
                 self.waiting.retain(|w| w.from != from);
@@ -285,55 +341,27 @@ impl Worker {
         }
     }
 
-    fn view(&self, from: ConnectionId) -> View {
-        match self.owner {
-            Some(owner) if owner != from => View::Committed,
-            _ => View::Latest,
-        }
+    fn is_outside(&self, from: ConnectionId) -> bool {
+        self.owner.is_some_and(|owner| owner != from)
     }
 
     fn must_wait(&self, from: ConnectionId, statement: &Statement) -> bool {
-        let is_free = matches!(
-            statement,
-            Statement::Select(_)
-                | Statement::Explain(_)
-                // Without a transaction of their own these are errors.
-                | Statement::Commit
-                | Statement::Rollback
-        );
-        self.view(from) == View::Committed && !is_free
+        // Without a transaction of their own these are errors.
+        let is_error = matches!(statement, Statement::Commit | Statement::Rollback);
+        self.is_outside(from) && !is_error
     }
 
     fn execute(&mut self, from: ConnectionId, statement: Statement, reply: &Sender<Finished>) {
-        let view = self.view(from);
+        let is_outside = self.is_outside(from);
         {
             let mut running = lock(&self.shared.running);
             *running = Some(from);
             self.shared.cancel_flag.store(false, Ordering::Relaxed);
         }
-        let columns = match &statement {
-            Statement::Select(_)
-            | Statement::Explain(_)
-            | Statement::Insert {
-                returning: Some(_), ..
-            } => self.db.describe(&statement, &[], view),
-            _ => Ok(Description {
-                parameters: Vec::new(),
-                columns: None,
-            }),
-        };
-        let (columns, result) = match columns {
-            Err(e) => (None, Err(e)),
-            Ok(description) => {
-                let result = match (view, &statement) {
-                    (View::Latest, _) => self.db.run(statement),
-                    (View::Committed, Statement::Commit | Statement::Rollback) => {
-                        Err(Error::Query("no transaction is open".into()))
-                    }
-                    (View::Committed, _) => self.db.run_outside(statement),
-                };
-                (description.columns, result)
-            }
+        let result = if is_outside {
+            Err(Error::Query("no transaction is open".into()))
+        } else {
+            self.run_statement(statement)
         };
         {
             // Also clears a late request to cancel, so it cannot hit anything
@@ -342,9 +370,18 @@ impl Worker {
             *running = None;
             self.shared.cancel_flag.store(false, Ordering::Relaxed);
         }
-        if view == View::Latest {
+        if !is_outside {
             self.owner = self.db.in_transaction().then_some(from);
         }
+        if self.db.commit_number() != self.shown {
+            self.shown = self.db.commit_number();
+            let snapshot = Arc::new(self.db.snapshot());
+            *lock(&self.shared.snapshot) = snapshot;
+        }
+        let (columns, result) = match result {
+            Ok((columns, output)) => (columns, Ok(output)),
+            Err(e) => (None, Err(e)),
+        };
         // If the client is gone, its `Disconnect` is already on the way.
         let _ = reply.send(Finished {
             result,
@@ -352,4 +389,29 @@ impl Worker {
             in_transaction: self.owner == Some(from),
         });
     }
+
+    /// Also gives the columns if the statement returns rows.
+    fn run_statement(&mut self, statement: Statement) -> Result<(Columns, Output)> {
+        match &statement {
+            Statement::Select(_) | Statement::Explain(_) => {
+                let mut found = Collected::default();
+                self.db.query(&statement, &mut found)?;
+                let names = found.columns.iter().map(|(name, _)| name.clone());
+                let output = Output::Rows {
+                    columns: names.collect(),
+                    rows: found.rows,
+                };
+                Ok((Some(found.columns), output))
+            }
+            Statement::Insert {
+                returning: Some(_), ..
+            } => {
+                let columns = self.db.describe(&statement, &[])?.columns;
+                Ok((columns, self.db.run(statement)?))
+            }
+            _ => Ok((None, self.db.run(statement)?)),
+        }
+    }
 }
+
+type Columns = Option<Vec<(String, DataType)>>;

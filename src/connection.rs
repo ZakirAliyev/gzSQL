@@ -9,13 +9,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::TcpStream;
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use crate::ast::Statement;
 use crate::datetime::{self, MICROS_PER_DAY};
 use crate::decimal::Decimal;
 use crate::describe::Description;
-use crate::engine::Output;
+use crate::engine::{Collected, Output, Receiver};
 use crate::error::{Error, Result};
 use crate::lexer::split_statements;
 use crate::parser::{parse, parse_with};
@@ -238,13 +239,21 @@ impl<'a> Connection<'a> {
 
     fn run_and_send(&mut self, statement: Statement) -> Done {
         let rows_tag = rows_tag(&statement);
+        if is_query(&statement) && !self.in_transaction {
+            let snapshot = self.link.snapshot();
+            let mut sender = Sender::new(&mut self.output, None);
+            let result = self.link.query(&snapshot, &statement, &mut sender);
+            let count = sender.finish(result)?;
+            let tag = query_tag(rows_tag, count);
+            return self.send(b'C', |m| put_text(m, &tag));
+        }
         let (output, columns) = self.run(statement)?;
         let tag = tag(&output, rows_tag);
         if let (Output::Rows { rows, .. }, Some(columns)) = (output, columns) {
             let binary = vec![false; columns.len()];
-            self.send_columns(&columns, &binary)?;
+            send_columns(&mut self.output, &columns, &binary)?;
             for row in rows {
-                self.send_row(&row, &binary)?;
+                send_row(&mut self.output, &row, &binary)?;
             }
         }
         self.send(b'C', |m| put_text(m, &tag))
@@ -273,7 +282,11 @@ impl<'a> Connection<'a> {
         let description = match parse_with(&sql, None)? {
             Some(statement) => {
                 let types = declared.iter().map(|id| type_of_id(*id)).collect();
-                self.link.describe(statement, types)?
+                if self.in_transaction {
+                    self.link.describe(statement, types)?
+                } else {
+                    self.link.snapshot().describe(&statement, &types)?
+                }
             }
             None => Description {
                 parameters: Vec::new(),
@@ -367,7 +380,7 @@ impl<'a> Connection<'a> {
             (portal.columns.clone(), portal.binary.clone())
         };
         match columns {
-            Some(columns) => self.send_columns(&columns, &binary),
+            Some(columns) => send_columns(&mut self.output, &columns, &binary),
             None => self.send(b'n', |_| {}),
         }
     }
@@ -384,12 +397,30 @@ impl<'a> Connection<'a> {
         }
         if let Some(statement) = portal.statement.take() {
             let rows_tag = rows_tag(&statement);
-            let (output, _) = self.run(statement)?;
+            let output = if is_query(&statement) && !self.in_transaction {
+                let snapshot = self.link.snapshot();
+                if max_rows == 0 {
+                    let expected = (portal.columns.as_deref(), &portal.binary[..]);
+                    let mut sender = Sender::new(&mut self.output, Some(expected));
+                    let result = self.link.query(&snapshot, &statement, &mut sender);
+                    let count = sender.finish(result)?;
+                    portal.tag = query_tag(rows_tag, count);
+                    self.send(b'C', |m| put_text(m, &portal.tag))?;
+                    self.portals.insert(name.to_string(), portal);
+                    return Ok(());
+                }
+                let mut found = Collected::default();
+                self.link.query(&snapshot, &statement, &mut found)?;
+                let columns = found.columns.into_iter();
+                Output::Rows {
+                    columns: columns.map(|(name, _)| name).collect(),
+                    rows: found.rows,
+                }
+            } else {
+                self.run(statement)?.0
+            };
             if !fits(&output, portal.columns.as_deref()) {
-                return Err(Error::Query(
-                    "the table changed since the statement was prepared; prepare it again".into(),
-                )
-                .into());
+                return Err(table_changed().into());
             }
             portal.tag = tag(&output, rows_tag);
             if let Output::Rows { rows, .. } = output {
@@ -402,7 +433,7 @@ impl<'a> Connection<'a> {
             let Some(row) = portal.rows.pop_front() else {
                 break;
             };
-            self.send_row(&row, &portal.binary)?;
+            send_row(&mut self.output, &row, &portal.binary)?;
         }
         if portal.rows.is_empty() {
             self.send(b'C', |m| put_text(m, &portal.tag))?;
@@ -427,66 +458,7 @@ impl<'a> Connection<'a> {
     // ---- sending ----
 
     fn send(&mut self, kind: u8, content: impl FnOnce(&mut Vec<u8>)) -> Done {
-        let mut out = Vec::new();
-        message(&mut out, kind, content);
-        Ok(self.output.write_all(&out)?)
-    }
-
-    fn send_columns(&mut self, columns: &[(String, DataType)], binary: &[bool]) -> Done {
-        let Ok(count) = i16::try_from(columns.len()) else {
-            return Err(Error::Query("too many columns".into()).into());
-        };
-        self.send(b'T', |m| {
-            m.extend(count.to_be_bytes());
-            for ((name, data_type), binary) in columns.iter().zip(binary) {
-                put_text(m, name);
-                m.extend([0; 6]); // which table and column it is: not told
-                m.extend(type_id(*data_type).to_be_bytes());
-                let size: i16 = match data_type {
-                    DataType::Int | DataType::Float | DataType::Timestamp => 8,
-                    DataType::Date => 4,
-                    DataType::Bool => 1,
-                    DataType::Text | DataType::Decimal | DataType::Blob | DataType::Json => -1,
-                };
-                m.extend(size.to_be_bytes());
-                m.extend((-1_i32).to_be_bytes());
-                m.extend(u16::from(*binary).to_be_bytes());
-            }
-        })
-    }
-
-    fn send_row(&mut self, row: &[Value], binary: &[bool]) -> Done {
-        self.send(b'D', |m| {
-            m.extend((row.len() as u16).to_be_bytes()); // checked in `send_columns`
-            for (value, binary) in row.iter().zip(binary) {
-                if *value == Value::Null {
-                    m.extend((-1_i32).to_be_bytes());
-                    continue;
-                }
-                let start = m.len();
-                m.extend([0; 4]);
-                match value {
-                    Value::Int(n) if *binary => m.extend(n.to_be_bytes()),
-                    Value::Float(n) if *binary => m.extend(n.to_be_bytes()),
-                    Value::Bool(b) if *binary => m.push(u8::from(*b)),
-                    Value::Decimal(n) if *binary => put_numeric(m, *n),
-                    Value::Date(days) if *binary => {
-                        let days = i64::from(*days) - DAYS_TO_2000;
-                        m.extend((days as i32).to_be_bytes()); // dates are far from the limit
-                    }
-                    Value::Timestamp(micros) if *binary => {
-                        let micros = micros - DAYS_TO_2000 * MICROS_PER_DAY;
-                        m.extend(micros.to_be_bytes());
-                    }
-                    Value::Blob(bytes) if *binary => m.extend(bytes),
-                    Value::Bool(b) => m.push(if *b { b't' } else { b'f' }),
-                    Value::Text(s) => m.extend(s.as_bytes()),
-                    other => m.extend(other.to_string().as_bytes()),
-                }
-                let length = (m.len() - start - 4) as u32;
-                m[start..start + 4].copy_from_slice(&length.to_be_bytes());
-            }
-        })
+        Ok(send(&mut self.output, kind, content)?)
     }
 
     /// Tells the client that it may go on.
@@ -522,6 +494,105 @@ impl<'a> Connection<'a> {
         error_message(&mut out, "ERROR", code, &text);
         self.output.write_all(&out)
     }
+}
+
+/// The columns that a client was told about, and which of them it wants in
+/// binary.
+type Expected<'a> = (Option<&'a [(String, DataType)]>, &'a [bool]);
+
+/// Sends the rows of a query to the client while they are found.
+struct Sender<'a, W: Write> {
+    output: &'a mut W,
+    /// Without this the columns are sent too.
+    expected: Option<Expected<'a>>,
+    /// Columns that are still to be sent. They wait until the first row is
+    /// there, because the query may fail before.
+    columns: Option<Vec<(String, DataType)>>,
+    binary: Vec<bool>,
+    count: usize,
+    failure: Option<Failure>,
+}
+
+impl<'a, W: Write> Sender<'a, W> {
+    fn new(output: &'a mut W, expected: Option<Expected<'a>>) -> Sender<'a, W> {
+        Sender {
+            output,
+            expected,
+            columns: None,
+            binary: Vec::new(),
+            count: 0,
+            failure: None,
+        }
+    }
+
+    fn send_columns(&mut self) -> Done {
+        match self.columns.take() {
+            Some(columns) => send_columns(self.output, &columns, &self.binary),
+            None => Ok(()),
+        }
+    }
+
+    /// Gives the number of rows, once the query has ended with `result`.
+    fn finish(mut self, result: Result<()>) -> std::result::Result<usize, Failure> {
+        if let Some(failure) = self.failure {
+            return Err(failure);
+        }
+        result?;
+        self.send_columns()?;
+        Ok(self.count)
+    }
+
+    fn note(&mut self, result: Done) -> ControlFlow<()> {
+        match result {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(failure) => {
+                self.failure = Some(failure);
+                ControlFlow::Break(())
+            }
+        }
+    }
+}
+
+impl<W: Write> Receiver for Sender<'_, W> {
+    fn columns(&mut self, columns: Vec<(String, DataType)>) -> ControlFlow<()> {
+        match self.expected {
+            None => {
+                self.binary = vec![false; columns.len()];
+                self.columns = Some(columns);
+            }
+            Some((expected, binary)) => {
+                let names = |columns: &[(String, DataType)]| {
+                    let names = columns.iter().map(|(name, _)| name.clone());
+                    names.collect::<Vec<_>>()
+                };
+                if expected.map(names) != Some(names(&columns)) {
+                    return self.note(Err(table_changed().into()));
+                }
+                self.binary = binary.to_vec();
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn row(&mut self, row: Vec<Value>) -> ControlFlow<()> {
+        self.count += 1;
+        if let Some((Some(expected), _)) = self.expected
+            && !row_fits(&row, expected)
+        {
+            return self.note(Err(table_changed().into()));
+        }
+        let sent = self.send_columns();
+        let sent = sent.and_then(|()| Ok(send_row(self.output, &row, &self.binary)?));
+        self.note(sent)
+    }
+}
+
+fn table_changed() -> Error {
+    Error::Query("the table changed since the statement was prepared; prepare it again".into())
+}
+
+fn is_query(statement: &Statement) -> bool {
+    matches!(statement, Statement::Select(_) | Statement::Explain(_))
 }
 
 type Columns = Option<Vec<(String, DataType)>>;
@@ -560,10 +631,12 @@ fn fits(output: &Output, expected: Option<&[(String, DataType)]>) -> bool {
         return !matches!(output, Output::Rows { .. }) && expected.is_none();
     };
     columns.iter().eq(expected.iter().map(|(name, _)| name))
-        && rows.iter().all(|row| {
-            let mut cells = row.iter().zip(expected);
-            cells.all(|(value, (_, t))| value.data_type().is_none_or(|actual| actual == *t))
-        })
+        && rows.iter().all(|row| row_fits(row, expected))
+}
+
+fn row_fits(row: &[Value], expected: &[(String, DataType)]) -> bool {
+    let mut cells = row.iter().zip(expected);
+    cells.all(|(value, (_, t))| value.data_type().is_none_or(|actual| actual == *t))
 }
 
 /// What the tag of a statement that returns rows begins with.
@@ -593,8 +666,15 @@ fn tag(output: &Output, rows_tag: &str) -> String {
         Output::Begun => "BEGIN".into(),
         Output::Committed => "COMMIT".into(),
         Output::RolledBack => "ROLLBACK".into(),
-        Output::Rows { .. } if rows_tag == "EXPLAIN" => rows_tag.into(),
-        Output::Rows { rows, .. } => format!("{rows_tag} {}", rows.len()),
+        Output::Rows { rows, .. } => query_tag(rows_tag, rows.len()),
+    }
+}
+
+fn query_tag(rows_tag: &str, count: usize) -> String {
+    if rows_tag == "EXPLAIN" {
+        rows_tag.into()
+    } else {
+        format!("{rows_tag} {count}")
     }
 }
 
@@ -748,6 +828,70 @@ fn finite(n: f64) -> Option<Value> {
 }
 
 // ---- messages ----
+
+fn send(out: &mut impl Write, kind: u8, content: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    message(&mut bytes, kind, content);
+    out.write_all(&bytes)
+}
+
+fn send_columns(out: &mut impl Write, columns: &[(String, DataType)], binary: &[bool]) -> Done {
+    let Ok(count) = i16::try_from(columns.len()) else {
+        return Err(Error::Query("too many columns".into()).into());
+    };
+    let sent = send(out, b'T', |m| {
+        m.extend(count.to_be_bytes());
+        for ((name, data_type), binary) in columns.iter().zip(binary) {
+            put_text(m, name);
+            m.extend([0; 6]); // which table and column it is: not told
+            m.extend(type_id(*data_type).to_be_bytes());
+            let size: i16 = match data_type {
+                DataType::Int | DataType::Float | DataType::Timestamp => 8,
+                DataType::Date => 4,
+                DataType::Bool => 1,
+                DataType::Text | DataType::Decimal | DataType::Blob | DataType::Json => -1,
+            };
+            m.extend(size.to_be_bytes());
+            m.extend((-1_i32).to_be_bytes());
+            m.extend(u16::from(*binary).to_be_bytes());
+        }
+    });
+    Ok(sent?)
+}
+
+fn send_row(out: &mut impl Write, row: &[Value], binary: &[bool]) -> io::Result<()> {
+    send(out, b'D', |m| {
+        m.extend((row.len() as u16).to_be_bytes()); // checked in `send_columns`
+        for (value, binary) in row.iter().zip(binary) {
+            if *value == Value::Null {
+                m.extend((-1_i32).to_be_bytes());
+                continue;
+            }
+            let start = m.len();
+            m.extend([0; 4]);
+            match value {
+                Value::Int(n) if *binary => m.extend(n.to_be_bytes()),
+                Value::Float(n) if *binary => m.extend(n.to_be_bytes()),
+                Value::Bool(b) if *binary => m.push(u8::from(*b)),
+                Value::Decimal(n) if *binary => put_numeric(m, *n),
+                Value::Date(days) if *binary => {
+                    let days = i64::from(*days) - DAYS_TO_2000;
+                    m.extend((days as i32).to_be_bytes()); // dates are far from the limit
+                }
+                Value::Timestamp(micros) if *binary => {
+                    let micros = micros - DAYS_TO_2000 * MICROS_PER_DAY;
+                    m.extend(micros.to_be_bytes());
+                }
+                Value::Blob(bytes) if *binary => m.extend(bytes),
+                Value::Bool(b) => m.push(if *b { b't' } else { b'f' }),
+                Value::Text(s) => m.extend(s.as_bytes()),
+                other => m.extend(other.to_string().as_bytes()),
+            }
+            let length = (m.len() - start - 4) as u32;
+            m[start..start + 4].copy_from_slice(&length.to_be_bytes());
+        }
+    })
+}
 
 fn message(out: &mut Vec<u8>, kind: u8, content: impl FnOnce(&mut Vec<u8>)) {
     out.push(kind);

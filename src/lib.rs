@@ -2,17 +2,22 @@
 //!
 //! A statement travels through the modules in this order:
 //! text -> `lexer` (tokens) -> `parser` (AST) -> `engine` (runs it) -> `btree` -> `pager`
-//! (cache) -> `disk`.
+//! -> `disk`.
+//! Between the last two, `cache` keeps the pages that all threads share.
 //!
 //! A query goes from `engine` through `bind` (finds what names stand for, checks
 //! types) to `query`, which runs it with the help of `plan` (chooses how to read the
-//! tables), `exec` (reads and joins them), `expr` (conditions), `group` and
-//! `window`. Queries inside queries go the same way. Changes of rows go from
+//! tables), `exec` (reads and joins them), `expr` (conditions), `group`, `window` and
+//! `sort`. Queries inside queries go the same way. Changes of rows go from
 //! `engine` through `changes`, which keeps the rules of the tables.
+//!
+//! `engine::Snapshot` is a saved version of the database that other threads can read
+//! while it changes. `server` gives one to every query.
 
 pub mod ast;
 pub mod bind;
 pub mod btree;
+pub mod cache;
 pub mod catalog;
 pub mod changes;
 pub mod codec;
@@ -34,5 +39,6 @@ pub mod parser;
 pub mod plan;
 pub mod query;
 pub mod server;
+pub mod sort;
 pub mod value;
 pub mod window;

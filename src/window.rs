@@ -10,7 +10,8 @@ use crate::error::{Error, Result};
 use crate::expr::Bound;
 use crate::group::{State, distinct_key};
 use crate::pager::Pager;
-use crate::query::{Row, compare_keys};
+use crate::query::Row;
+use crate::sort::compare_keys;
 use crate::value::Value;
 
 #[derive(Clone, PartialEq)]
@@ -27,6 +28,12 @@ pub struct Window {
 
 impl Window {
     /// The expressions in it.
+    pub fn parts(&self) -> impl Iterator<Item = &Bound> {
+        let order = self.order.iter().map(|(expr, _)| expr);
+        self.values.iter().chain(&self.partition).chain(order)
+    }
+
+    /// The same, to change them.
     pub fn parts_mut(&mut self) -> impl Iterator<Item = &mut Bound> {
         let order = self.order.iter_mut().map(|(expr, _)| expr);
         let values = self.values.iter_mut();
@@ -46,6 +53,7 @@ struct Line {
 /// Appends the results of all functions to every row.
 pub fn add_results(pager: &mut Pager, windows: &[Window], rows: &mut [Row]) -> Result<()> {
     for window in windows {
+        let descending: Vec<bool> = window.order.iter().map(|(_, d)| *d).collect();
         let mut partitions = HashMap::new();
         let mut lines = Vec::with_capacity(rows.len());
         for (i, row) in rows.iter().enumerate() {
@@ -65,10 +73,12 @@ pub fn add_results(pager: &mut Pager, windows: &[Window], rows: &mut [Row]) -> R
         // Equal rows stay in the order they were found.
         lines.sort_by(|a, b| {
             let partition = a.partition.cmp(&b.partition);
-            partition.then_with(|| compare_keys(&a.order, &b.order, &window.order))
+            partition.then_with(|| compare_keys(&a.order, &b.order, &descending))
         });
         for lines in lines.chunk_by(|a, b| a.partition == b.partition) {
-            window.run(pager, lines, &mut |row, value| rows[row].push(value))?;
+            window.run(pager, lines, &descending, &mut |row, value| {
+                rows[row].push(value)
+            })?;
         }
     }
     Ok(())
@@ -80,6 +90,7 @@ impl Window {
         &self,
         pager: &mut Pager,
         lines: &[Line],
+        descending: &[bool],
         emit: &mut dyn FnMut(usize, Value),
     ) -> Result<()> {
         let mut total = Running::default();
@@ -90,7 +101,7 @@ impl Window {
             if i == peers.end {
                 group += 1;
                 let is_peer = |other: &Line| {
-                    compare_keys(&line.order, &other.order, &self.order) == Ordering::Equal
+                    compare_keys(&line.order, &other.order, descending) == Ordering::Equal
                 };
                 peers = i..i + lines[i..].iter().take_while(|l| is_peer(l)).count();
             }

@@ -6,10 +6,10 @@ use std::rc::Rc;
 
 use crate::btree::{self, Cursor};
 use crate::catalog::{Index, Table};
-use crate::codec::{decode_id, decode_row, entry_value, index_key};
+use crate::codec::{decode_id, decode_row, decode_used, index_key, split_entry, text_limit};
 use crate::error::{Error, Result};
 use crate::expr::{Bound, NoQueries, Queries};
-use crate::pager::Pager;
+use crate::pager::{PageId, Pager};
 use crate::plan::{Access, KeyRange, Method, Source, SourceKind, Step, column_key, plan_access};
 use crate::query::{self, Found, Row};
 use crate::value::Value;
@@ -18,12 +18,20 @@ type HashTable = HashMap<Vec<u8>, Vec<Row>>;
 /// Receives each finished row; `Break` means that no more are needed.
 type Emit<'a> = dyn FnMut(&mut Pager, &[Value]) -> Result<ControlFlow<()>> + 'a;
 
-/// Finds all rows of the query. Rows of the first table come oldest first.
-pub fn run(pager: &mut Pager, sources: &[Source], steps: &[Step], emit: &mut Emit) -> Result<()> {
+/// Finds all rows of the query. `used` tells which columns of the long row
+/// anyone reads; the others may stay NULL.
+pub fn run(
+    pager: &mut Pager,
+    sources: &[Source],
+    steps: &[Step],
+    used: &[bool],
+    emit: &mut Emit,
+) -> Result<()> {
     let width = sources.iter().map(Source::width).sum();
     let mut runner = Runner {
         sources,
         steps,
+        used,
         hashes: vec![None; steps.len()],
     };
     let _ = runner.step(pager, 0, &mut vec![Value::Null; width], emit)?;
@@ -36,7 +44,12 @@ pub fn matching_ids(pager: &mut Pager, table: &Table, filter: &[Bound]) -> Resul
     let access = plan_access(pager, table, filter)?;
     let mut rows = Rows::open(pager, table, &access)?;
     let mut ids = Vec::new();
-    while let Some((id, row)) = rows.next(pager, table)? {
+    let mut used = vec![false; table.columns.len()];
+    for condition in filter {
+        condition.visit_columns(&mut |i| used[i] = true);
+    }
+    let mut row = vec![Value::Null; used.len()];
+    while let Some(id) = rows.next(pager, table, &mut row, &used)? {
         if all_match(pager, filter, &row)? {
             ids.push(id);
         }
@@ -45,9 +58,19 @@ pub fn matching_ids(pager: &mut Pager, table: &Table, filter: &[Bound]) -> Resul
 }
 
 pub fn read_row(pager: &mut Pager, table: &Table, id: u64) -> Result<Row> {
-    let bytes = btree::get(pager, table.root, &id.to_be_bytes())?
-        .ok_or_else(|| Error::Corrupt(format!("row {id} is missing")))?;
-    decode_row(&bytes, table.columns.len())
+    find_row(pager, table, id, |bytes| {
+        decode_row(bytes, table.columns.len())
+    })
+}
+
+fn find_row<T>(
+    pager: &mut Pager,
+    table: &Table,
+    id: u64,
+    read: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+    btree::get_with(pager, table.root, &id.to_be_bytes(), read)?
+        .ok_or_else(|| Error::Corrupt(format!("row {id} is missing")))
 }
 
 /// For each value of a column, by its hash key, the numbers of its rows.
@@ -56,7 +79,9 @@ pub type ValueRows = HashMap<Vec<u8>, Vec<u64>>;
 pub fn rows_by_value(pager: &mut Pager, table: &Table, column: usize) -> Result<ValueRows> {
     let mut found = ValueRows::new();
     let mut rows = Rows::open(pager, table, &Access::Scan)?;
-    while let Some((id, row)) = rows.next(pager, table)? {
+    let used: Vec<bool> = (0..table.columns.len()).map(|i| i == column).collect();
+    let mut row = vec![Value::Null; used.len()];
+    while let Some(id) = rows.next(pager, table, &mut row, &used)? {
         if let Some(key) = hash_key(&row[column]) {
             found.entry(key).or_default().push(id);
         }
@@ -79,6 +104,14 @@ enum Rows {
     Scan(Cursor),
     /// Row numbers found in an index.
     Ids(std::vec::IntoIter<u64>),
+    /// Reads an index step by step.
+    Ordered {
+        root: PageId,
+        /// What is still to be read, the next one last.
+        ranges: Vec<KeyRange>,
+        backward: bool,
+        current: Option<(Cursor, KeyRange)>,
+    },
 }
 
 impl Rows {
@@ -86,6 +119,22 @@ impl Rows {
         match access {
             Access::Scan => Ok(Rows::Scan(Cursor::seek(pager, table.root, &[])?)),
             Access::Index(i, ranges) => Rows::in_ranges(pager, &table.indexes[*i], ranges),
+            Access::Ordered {
+                index,
+                ranges,
+                backward,
+            } => {
+                let mut ranges = ranges.clone();
+                if !backward {
+                    ranges.reverse();
+                }
+                Ok(Rows::Ordered {
+                    root: table.indexes[*index].root,
+                    ranges,
+                    backward: *backward,
+                    current: None,
+                })
+            }
             Access::Rows(ids) => Ok(Rows::Ids(ids.clone().into_iter())),
         }
     }
@@ -94,12 +143,12 @@ impl Rows {
         let mut ids = Vec::new();
         for range in ranges {
             let mut cursor = Cursor::seek(pager, index.root, &range.lower)?;
-            while let Some((key, _)) = cursor.next(pager)? {
-                let value = entry_value(&key);
-                if value > &range.upper[..] {
-                    break;
-                }
-                ids.push(decode_id(&key[value.len()..])?);
+            let entry = |key: &[u8], _: &[u8]| {
+                let (values, id) = split_entry(key)?;
+                Ok((!range.ends_before(values)).then_some(id))
+            };
+            while let Some(Some(id)) = cursor.next_with(pager, entry)? {
+                ids.push(id);
             }
         }
         // Same order as a full scan, and neighbours share a page.
@@ -107,20 +156,64 @@ impl Rows {
         Ok(Rows::Ids(ids.into_iter()))
     }
 
-    fn next(&mut self, pager: &mut Pager, table: &Table) -> Result<Option<(u64, Row)>> {
-        match self {
-            Rows::Scan(cursor) => match cursor.next(pager)? {
-                None => Ok(None),
-                Some((id, row)) => {
-                    let row = decode_row(&row, table.columns.len())?;
-                    Ok(Some((decode_id(&id)?, row)))
+    /// Puts the used columns of the next row into `slot` and returns its number.
+    fn next(
+        &mut self,
+        pager: &mut Pager,
+        table: &Table,
+        slot: &mut [Value],
+        used: &[bool],
+    ) -> Result<Option<u64>> {
+        let id = match self {
+            Rows::Scan(cursor) => {
+                return cursor.next_with(pager, |id, row| {
+                    decode_used(row, slot, used)?;
+                    decode_id(id)
+                });
+            }
+            Rows::Ids(ids) => ids.next(),
+            Rows::Ordered {
+                root,
+                ranges,
+                backward,
+                current,
+            } => loop {
+                let Some((cursor, range)) = current else {
+                    let Some(range) = ranges.pop() else {
+                        break None;
+                    };
+                    let start = if *backward {
+                        range.end()
+                    } else {
+                        range.lower.clone()
+                    };
+                    let cursor = Cursor::seek(pager, *root, &start)?;
+                    *current = Some((cursor, range));
+                    continue;
+                };
+                let entry = if *backward {
+                    cursor.previous(pager)?
+                } else {
+                    cursor.next(pager)?.map(|(key, _)| key)
+                };
+                if let Some(key) = entry {
+                    let (values, id) = split_entry(&key)?;
+                    let is_inside = if *backward {
+                        values >= &range.lower[..]
+                    } else {
+                        !range.ends_before(values)
+                    };
+                    if is_inside {
+                        break Some(id);
+                    }
                 }
+                *current = None;
             },
-            Rows::Ids(ids) => match ids.next() {
-                None => Ok(None),
-                Some(id) => Ok(Some((id, read_row(pager, table, id)?))),
-            },
+        };
+        if let Some(id) = id {
+            find_row(pager, table, id, |row| decode_used(row, slot, used))?;
         }
+        Ok(id)
     }
 }
 
@@ -129,6 +222,7 @@ impl Rows {
 struct Runner<'a> {
     sources: &'a [Source],
     steps: &'a [Step],
+    used: &'a [bool],
     /// For each step that uses one, the hash table once it is built.
     hashes: Vec<Option<Rc<HashTable>>>,
 }
@@ -148,15 +242,11 @@ enum Candidates<'a> {
 
 impl Candidates<'_> {
     /// Puts the next candidate into `slot`. Returns false at the end.
-    fn load_next(&mut self, pager: &mut Pager, slot: &mut [Value]) -> Result<bool> {
+    fn load_next(&mut self, pager: &mut Pager, slot: &mut [Value], used: &[bool]) -> Result<bool> {
         let (rows, next) = match self {
             Candidates::None => return Ok(false),
             Candidates::Read(rows, table) => {
-                let Some((_, row)) = rows.next(pager, table)? else {
-                    return Ok(false);
-                };
-                put_row(slot, row);
-                return Ok(true);
+                return Ok(rows.next(pager, table, slot, used)?.is_some());
             }
             Candidates::Kept(found, next) => (Some(&found.rows), next),
             Candidates::Hashed { table, key, next } => (table.get(key), next),
@@ -212,7 +302,8 @@ impl<'a> Runner<'a> {
         }
         let mut candidates = self.candidates(pager, depth, row)?;
         let mut found = false;
-        while candidates.load_next(pager, &mut row[source.range()])? {
+        let used = &self.used[source.range()];
+        while candidates.load_next(pager, &mut row[source.range()], used)? {
             let (is_partner, flow) = self.try_row(pager, depth, row, emit)?;
             found |= is_partner;
             if flow.is_break() {
@@ -262,20 +353,22 @@ impl<'a> Runner<'a> {
                     Ok(Candidates::Kept(found, 0))
                 }
             },
-            Method::Lookup { index, key } => {
+            Method::Lookup { index, keys } => {
                 let Some(table) = source.table() else {
                     return Ok(Candidates::None); // a query has no indexes
                 };
                 let index = &table.indexes[*index];
-                let data_type = table.columns[index.column].data_type;
-                let Some(key) = column_key(&key.eval(row, pager)?, data_type) else {
-                    return Ok(Candidates::None);
-                };
-                let range = KeyRange {
-                    lower: key.clone(),
-                    upper: key,
-                };
-                let rows = Rows::in_ranges(pager, index, &[range])?;
+                let mut wanted = Vec::new();
+                for (value, column) in keys.iter().zip(&index.columns) {
+                    let value = value.eval(row, pager)?;
+                    let data_type = table.columns[*column].data_type;
+                    let limit = text_limit(index.columns.len());
+                    match column_key(&value, data_type, limit) {
+                        Some(key) => wanted.extend(key),
+                        None => return Ok(Candidates::None),
+                    }
+                }
+                let rows = Rows::in_ranges(pager, index, &[KeyRange::only(wanted)])?;
                 Ok(Candidates::Read(rows, table))
             }
             Method::Hash { keys, .. } => {
@@ -289,7 +382,7 @@ impl<'a> Runner<'a> {
                 let table = match &self.hashes[depth] {
                     Some(table) => table.clone(),
                     None => {
-                        let table = Rc::new(build_hash(pager, step, source, row.len())?);
+                        let table = Rc::new(build_hash(pager, step, source, self.used)?);
                         self.hashes[depth] = Some(table.clone());
                         table
                     }
@@ -301,7 +394,7 @@ impl<'a> Runner<'a> {
     }
 }
 
-fn build_hash(pager: &mut Pager, step: &Step, source: &Source, width: usize) -> Result<HashTable> {
+fn build_hash(pager: &mut Pager, step: &Step, source: &Source, used: &[bool]) -> Result<HashTable> {
     let mut hash = HashTable::new();
     let Method::Hash {
         access,
@@ -312,35 +405,46 @@ fn build_hash(pager: &mut Pager, step: &Step, source: &Source, width: usize) -> 
         return Ok(hash);
     };
     // Conditions expect the long row; only this table's part is filled in.
-    let mut long_row = vec![Value::Null; width];
-    let mut add = |pager: &mut Pager, row: Row| {
+    let mut long_row = vec![Value::Null; used.len()];
+    let mut add = |pager: &mut Pager, long_row: &mut Row| -> Result<()> {
         let mut key = Some(Vec::new());
         for (column, _) in keys {
-            add_to_hash_key(&mut key, &row[*column]);
+            add_to_hash_key(&mut key, &long_row[source.offset + column]);
         }
-        if let Some(key) = key {
-            long_row[source.range()].clone_from_slice(&row);
-            if all_match(pager, filter, &long_row)? {
-                hash.entry(key).or_default().push(row);
-            }
+        if let Some(key) = key
+            && all_match(pager, filter, long_row)?
+        {
+            let row = long_row[source.range()].iter_mut();
+            let row = row.map(|value| std::mem::replace(value, Value::Null));
+            hash.entry(key).or_default().push(row.collect());
         }
-        Ok(ControlFlow::Continue(()))
+        Ok(())
     };
     match &source.kind {
         SourceKind::Table(table) => {
             let mut rows = Rows::open(pager, table, access)?;
-            while let Some((_, row)) = rows.next(pager, table)? {
-                let _: ControlFlow<()> = add(pager, row)?;
+            let (range, used) = (source.range(), &used[source.range()]);
+            while rows
+                .next(pager, table, &mut long_row[range.clone()], used)?
+                .is_some()
+            {
+                add(pager, &mut long_row)?;
             }
         }
         SourceKind::Query { query, keep, .. } => {
             let outer = query.outer_values(&[], &mut NoQueries)?;
             if *keep {
                 for row in &pager.rows(&query.query, &outer, usize::MAX)?.rows {
-                    let _: ControlFlow<()> = add(pager, row.clone())?;
+                    long_row[source.range()].clone_from_slice(row);
+                    add(pager, &mut long_row)?;
                 }
             } else {
-                query::run(pager, &query.query, &outer, usize::MAX, &mut add)?;
+                let mut emit = |pager: &mut Pager, row: Row| {
+                    put_row(&mut long_row[source.range()], row);
+                    add(pager, &mut long_row)?;
+                    Ok(ControlFlow::Continue(()))
+                };
+                query::run(pager, &query.query, &outer, usize::MAX, &mut emit)?;
             }
         }
     }

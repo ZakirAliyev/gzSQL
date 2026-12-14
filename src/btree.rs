@@ -14,7 +14,8 @@
 //! overflow   = page header | next page (u32) | part of the value
 //! ```
 
-use std::rc::Rc;
+use std::borrow::Cow;
+use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::pager::{
@@ -36,7 +37,7 @@ const POSITIONS_AT: usize = 8;
 const OVERFLOW_DATA_AT: usize = 12;
 const OVERFLOW_DATA: usize = PAGE_SIZE - OVERFLOW_DATA_AT;
 
-struct Node(Rc<Page>);
+struct Node(Arc<Page>);
 
 impl Node {
     fn read(pager: &mut Pager, id: PageId) -> Result<Node> {
@@ -106,6 +107,16 @@ fn cell_key(cell: &[u8]) -> &[u8] {
 }
 
 pub fn get(pager: &mut Pager, root: PageId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    get_with(pager, root, key, |value| Ok(value.to_vec()))
+}
+
+/// Lends out the value of a key instead of copying it.
+pub fn get_with<T>(
+    pager: &mut Pager,
+    root: PageId,
+    key: &[u8],
+    read: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<Option<T>> {
     if root == NONE {
         return Ok(None);
     }
@@ -114,7 +125,7 @@ pub fn get(pager: &mut Pager, root: PageId, key: &[u8]) -> Result<Option<Vec<u8>
         node = Node::read(pager, node.child(node.child_index(key)))?;
     }
     match node.search(key) {
-        Ok(i) => read_value(pager, &node, i).map(Some),
+        Ok(i) => read(&read_value(pager, &node, i)?).map(Some),
         Err(_) => Ok(None),
     }
 }
@@ -392,7 +403,7 @@ fn write_overflow(pager: &mut Pager, value: &[u8]) -> Result<PageId> {
     Ok(next)
 }
 
-fn read_overflow(pager: &mut Pager, id: PageId) -> Result<(Rc<Page>, PageId)> {
+fn read_overflow(pager: &mut Pager, id: PageId) -> Result<(Arc<Page>, PageId)> {
     let page = pager.read(id)?;
     if page[4] != KIND_OVERFLOW {
         return Err(Error::Corrupt(format!("page {id} is not an overflow page")));
@@ -401,11 +412,11 @@ fn read_overflow(pager: &mut Pager, id: PageId) -> Result<(Rc<Page>, PageId)> {
     Ok((page, next))
 }
 
-fn read_value(pager: &mut Pager, node: &Node, i: usize) -> Result<Vec<u8>> {
+fn read_value<'a>(pager: &mut Pager, node: &'a Node, i: usize) -> Result<Cow<'a, [u8]>> {
     let rest = node.rest(i);
     let len = get_u32(rest, 0) as usize;
     if is_inline(node.key(i).len(), len) {
-        return Ok(rest[4..].to_vec());
+        return Ok(Cow::Borrowed(&rest[4..]));
     }
     let mut value = Vec::new();
     let mut next = get_u32(rest, 4);
@@ -415,7 +426,7 @@ fn read_value(pager: &mut Pager, node: &Node, i: usize) -> Result<Vec<u8>> {
         value.extend(&page[OVERFLOW_DATA_AT..OVERFLOW_DATA_AT + part]);
         next = after;
     }
-    Ok(value)
+    Ok(Cow::Owned(value))
 }
 
 fn release_overflow(pager: &mut Pager, node: &Node, i: usize) -> Result<()> {
@@ -451,8 +462,33 @@ pub fn estimate_count(pager: &mut Pager, root: PageId) -> Result<f64> {
     Ok(count)
 }
 
+/// Roughly which part of the entries lies from `from` up to `to`, from 0 to 1.
+pub fn estimate_part(pager: &mut Pager, root: PageId, from: &[u8], to: &[u8]) -> Result<f64> {
+    let (mut id, mut width) = (root, 1.0);
+    // One path as long as both are in the same place.
+    while id != NONE {
+        let node = Node::read(pager, id)?;
+        width /= node.count() as f64;
+        if node.is_leaf() {
+            let place = |key| {
+                let (Ok(i) | Err(i)) = node.search(key);
+                i as f64
+            };
+            return Ok((place(to) - place(from)).max(0.0) * width);
+        }
+        let (i, j) = (node.child_index(from), node.child_index(to));
+        if i != j {
+            let start = estimate_position(pager, node.child(i), from)?;
+            let end = estimate_position(pager, node.child(j), to)?;
+            return Ok((j as f64 + end - i as f64 - start).max(0.0) * width);
+        }
+        id = node.child(i);
+    }
+    Ok(0.0)
+}
+
 /// Roughly which part of the entries comes before `key`, from 0 to 1.
-pub fn estimate_position(pager: &mut Pager, root: PageId, key: &[u8]) -> Result<f64> {
+fn estimate_position(pager: &mut Pager, root: PageId, key: &[u8]) -> Result<f64> {
     let (mut position, mut width) = (0.0, 1.0);
     let mut id = root;
     while id != NONE {
@@ -514,6 +550,15 @@ impl Cursor {
 
     /// Returns the next key and value.
     pub fn next(&mut self, pager: &mut Pager) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        self.next_with(pager, |key, value| Ok((key.to_vec(), value.to_vec())))
+    }
+
+    /// The same, but lends the key and value out instead of copying them.
+    pub fn next_with<T>(
+        &mut self,
+        pager: &mut Pager,
+        read: impl FnOnce(&[u8], &[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
         while let Some((node, position)) = self.path.last_mut() {
             let i = *position;
             if i == node.count() {
@@ -522,11 +567,43 @@ impl Cursor {
             }
             *position += 1;
             if node.is_leaf() {
-                let key = node.key(i).to_vec();
-                return Ok(Some((key, read_value(pager, node, i)?)));
+                let value = read_value(pager, node, i)?;
+                return read(node.key(i), &value).map(Some);
             }
             let child = Node::read(pager, node.child(i))?;
             self.path.push((child, 0));
+        }
+        Ok(None)
+    }
+
+    /// Goes one entry back and returns its key.
+    pub fn previous(&mut self, pager: &mut Pager) -> Result<Option<Vec<u8>>> {
+        while let Some((node, position)) = self.path.last_mut() {
+            if node.is_leaf() {
+                if *position > 0 {
+                    *position -= 1;
+                    return Ok(Some(node.key(*position).to_vec()));
+                }
+                self.path.pop();
+                continue;
+            }
+            // The child at `position - 1` is done; the one before it is next.
+            if *position <= 1 {
+                self.path.pop();
+                continue;
+            }
+            *position -= 1;
+            let mut id = node.child(*position - 1);
+            loop {
+                let node = Node::read(pager, id)?;
+                let count = node.count();
+                let is_leaf = node.is_leaf();
+                id = if is_leaf { NONE } else { node.child(count - 1) };
+                self.path.push((node, count));
+                if is_leaf {
+                    break;
+                }
+            }
         }
         Ok(None)
     }
@@ -536,29 +613,31 @@ impl Cursor {
 mod tests {
     use std::collections::BTreeMap;
     use std::io;
+    use std::sync::Mutex;
 
     use super::*;
     use crate::disk::Disk;
 
     #[derive(Default)]
-    struct MemoryDisk(Vec<u8>);
+    struct MemoryDisk(Mutex<Vec<u8>>);
 
     impl Disk for MemoryDisk {
         fn len(&self) -> io::Result<u64> {
-            Ok(self.0.len() as u64)
+            Ok(self.0.lock().unwrap().len() as u64)
         }
-        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
             let at = offset as usize;
-            buf.copy_from_slice(&self.0[at..at + buf.len()]);
+            buf.copy_from_slice(&self.0.lock().unwrap()[at..at + buf.len()]);
             Ok(())
         }
-        fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-            let at = offset as usize;
-            self.0.resize(self.0.len().max(at + data.len()), 0);
-            self.0[at..at + data.len()].copy_from_slice(data);
+        fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+            let (at, mut bytes) = (offset as usize, self.0.lock().unwrap());
+            let len = bytes.len().max(at + data.len());
+            bytes.resize(len, 0);
+            bytes[at..at + data.len()].copy_from_slice(data);
             Ok(())
         }
-        fn sync(&mut self) -> io::Result<()> {
+        fn sync(&self) -> io::Result<()> {
             Ok(())
         }
     }
@@ -663,6 +742,11 @@ mod tests {
                 let wanted = map.range(from.clone()..);
                 let wanted: Vec<_> = wanted.map(|(k, v)| (k.clone(), v.clone())).collect();
                 assert_eq!(entries(&mut pager, root, &from), wanted, "step {step}");
+                let mut cursor = Cursor::seek(&mut pager, root, &from).unwrap();
+                for (key, _) in map.range(..from).rev() {
+                    assert_eq!(cursor.previous(&mut pager).unwrap().as_ref(), Some(key));
+                }
+                assert_eq!(cursor.previous(&mut pager).unwrap(), None);
                 // No page may be lost or used twice.
                 let used = pages_in_tree(&mut pager, root);
                 assert_eq!(used + pager.spare_pages(), pager.page_count());
