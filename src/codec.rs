@@ -1,6 +1,6 @@
 //! Turns rows, index keys and table descriptions into bytes and back.
 
-use crate::ast::Column;
+use crate::ast::{Column, IndexKind};
 use crate::engine::{Index, Table};
 use crate::error::{Error, Result};
 use crate::value::{DataType, Value};
@@ -36,17 +36,35 @@ pub fn index_key(value: &Value) -> Vec<u8> {
         Value::Text(s) => {
             // Ends with 0 0, and a real 0 becomes 0 255, so a text always sorts
             // before a longer text that begins with it.
-            for byte in s.bytes().take(INDEXED_TEXT) {
-                key.push(byte);
-                if byte == 0 {
-                    key.push(255);
-                }
-            }
+            put_key_text(&mut key, s);
             key.extend([0, 0]);
         }
         Value::Bool(b) => key.push(u8::from(*b)),
     }
     key
+}
+
+fn put_key_text(key: &mut Vec<u8>, s: &str) {
+    for byte in s.bytes().take(INDEXED_TEXT) {
+        key.push(byte);
+        if byte == 0 {
+            key.push(255);
+        }
+    }
+}
+
+/// The keys of all texts that begin with `prefix` lie between these two.
+pub fn prefix_keys(prefix: &str) -> (Vec<u8>, Vec<u8>) {
+    let mut lower = MIN_KEY.to_vec();
+    put_key_text(&mut lower, prefix);
+    let mut upper = lower.clone();
+    upper.push(255); // no text contains this byte
+    (lower, upper)
+}
+
+/// Whether equal keys mean equal values; not so if a long text was cut.
+pub fn is_exact(key: &[u8]) -> bool {
+    key.len() < INDEXED_TEXT
 }
 
 /// An index entry: the value, then the row number to tell equal values apart.
@@ -72,25 +90,27 @@ pub fn decode_id(key: &[u8]) -> Result<u64> {
 
 pub fn encode_row(row: &[Value]) -> Vec<u8> {
     let mut out = Vec::new();
-    for value in row {
-        match value {
-            Value::Null => out.push(0),
-            Value::Int(n) => {
-                out.push(1);
-                out.extend(n.to_le_bytes());
-            }
-            Value::Float(n) => {
-                out.push(2);
-                out.extend(n.to_le_bytes());
-            }
-            Value::Text(s) => {
-                out.push(3);
-                put_text(&mut out, s);
-            }
-            Value::Bool(b) => out.extend([4, u8::from(*b)]),
-        }
-    }
+    row.iter().for_each(|value| put_value(&mut out, value));
     out
+}
+
+pub fn put_value(out: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Null => out.push(0),
+        Value::Int(n) => {
+            out.push(1);
+            out.extend(n.to_le_bytes());
+        }
+        Value::Float(n) => {
+            out.push(2);
+            out.extend(n.to_le_bytes());
+        }
+        Value::Text(s) => {
+            out.push(3);
+            put_text(out, s);
+        }
+        Value::Bool(b) => out.extend([4, u8::from(*b)]),
+    }
 }
 
 pub fn decode_row(bytes: &[u8], columns: usize) -> Result<Vec<Value>> {
@@ -124,6 +144,19 @@ pub fn encode_table(name: &str, table: &Table) -> Vec<u8> {
         put_len(&mut out, index.column);
         out.extend(index.root.to_le_bytes());
     }
+    // Everything below was added in version 0.7.
+    for column in &table.columns {
+        out.push(u8::from(column.serial));
+        put_value(&mut out, &column.default);
+    }
+    for index in &table.indexes {
+        out.push(match index.kind {
+            IndexKind::Plain => 0,
+            IndexKind::Unique => 1,
+            IndexKind::Primary => 2,
+        });
+    }
+    out.extend(table.last_serial.to_le_bytes());
     out
 }
 
@@ -132,7 +165,7 @@ pub fn decode_table(id: u64, bytes: &[u8]) -> Result<(String, Table)> {
     let name = r.text()?;
     let root = r.u32()?;
     let next_row = u64::from_le_bytes(r.array()?);
-    let columns = r.list(|r| {
+    let mut columns = r.list(|r| {
         Ok(Column {
             name: r.text()?,
             data_type: match r.byte()? {
@@ -143,15 +176,35 @@ pub fn decode_table(id: u64, bytes: &[u8]) -> Result<(String, Table)> {
                 _ => return Err(bad_record()),
             },
             not_null: r.byte()? != 0,
+            default: Value::Null,
+            serial: false,
         })
     })?;
-    let indexes = r.list(|r| {
+    let mut indexes = r.list(|r| {
         Ok(Index {
             name: r.text()?,
             column: r.u32()? as usize,
             root: r.u32()?,
+            kind: IndexKind::Plain,
         })
     })?;
+    let mut last_serial = 0;
+    // Older files end here.
+    if !r.rest.is_empty() {
+        for column in &mut columns {
+            column.serial = r.byte()? != 0;
+            column.default = r.value()?;
+        }
+        for index in &mut indexes {
+            index.kind = match r.byte()? {
+                0 => IndexKind::Plain,
+                1 => IndexKind::Unique,
+                2 => IndexKind::Primary,
+                _ => return Err(bad_record()),
+            };
+        }
+        last_serial = i64::from_le_bytes(r.array()?);
+    }
     r.finish()?;
     if indexes.iter().any(|i| i.column >= columns.len()) {
         return Err(bad_record());
@@ -162,6 +215,7 @@ pub fn decode_table(id: u64, bytes: &[u8]) -> Result<(String, Table)> {
         indexes,
         root,
         next_row,
+        last_serial,
     };
     Ok((name, table))
 }
@@ -289,6 +343,24 @@ mod tests {
             assert!(&keys[keys.len() - 1][..] < MAX_KEY);
         }
         assert_eq!(index_key(&float(-0.0)), index_key(&float(0.0)));
+    }
+
+    #[test]
+    fn prefix_keys_enclose_exactly_the_texts_with_the_prefix() {
+        let long = "x".repeat(300);
+        for prefix in ["a", "a\0", "ə", &long] {
+            let (lower, upper) = prefix_keys(prefix);
+            let inside = |s: &str| {
+                let key = index_key(&Value::Text(s.into()));
+                lower <= key && key <= upper
+            };
+            for end in ["", "\0", "\0z", "z", "\u{10FFFF}"] {
+                assert!(inside(&format!("{prefix}{end}")), "{prefix:?} {end:?}");
+            }
+            for other in ["", "\u{1}", "b", "ɚ", "y"] {
+                assert!(!inside(other), "{prefix:?} {other:?}");
+            }
+        }
     }
 
     #[test]

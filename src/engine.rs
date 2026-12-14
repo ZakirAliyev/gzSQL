@@ -1,7 +1,8 @@
 //! Runs statements against the B+Trees.
 //!
 //! Each table is a tree from row number to row. Each index is a tree whose keys
-//! are the column's value followed by the row number. The catalog is a tree
+//! are the column's value followed by the row number; UNIQUE and PRIMARY KEY
+//! are indexes that refuse a second row with the same value. The catalog is a tree
 //! from table number to the table's description, and the file header points to it.
 //!
 //! Every statement is all or nothing. Outside BEGIN ... COMMIT each one is
@@ -15,15 +16,20 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::ast::{Column, Expr, Select, Statement, TableName};
+use crate::ast::{
+    Column, ColumnDef, Expr, IndexKind, Select, SelectList, Statement, TableChange, TableName,
+};
 use crate::btree::{self, Cursor};
-use crate::codec::{decode_id, decode_row, decode_table, encode_row, encode_table, entry_key};
+use crate::codec::{
+    NULL_KEY, decode_id, decode_row, decode_table, encode_row, encode_table, entry_key,
+    entry_value, index_key, is_exact,
+};
 use crate::describe::{self, Description, find_alias, output_name};
 use crate::disk::{Disk, FileDisk};
 use crate::error::{Error, Result};
 use crate::exec::{self, matching_ids, read_row};
 use crate::expr::{Binder, Bound, ScopeTable, bind, bind_bool, column_index};
-use crate::group::{Grouping, Groups};
+use crate::group::{Grouping, Groups, distinct_key};
 use crate::pager::{NONE, PageId, Pager};
 use crate::parser::parse;
 use crate::plan::{self, Condition, MAX_TABLES, Source};
@@ -39,6 +45,8 @@ pub struct Table {
     pub indexes: Vec<Index>,
     pub(crate) root: PageId,
     pub(crate) next_row: u64,
+    /// The largest number that the SERIAL column has had.
+    pub(crate) last_serial: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -46,8 +54,12 @@ pub struct Index {
     pub name: String,
     /// Position of the indexed column in the table.
     pub column: usize,
+    pub kind: IndexKind,
     pub(crate) root: PageId,
 }
+
+/// Changes a row and, for a SERIAL column, the table's last number.
+type ChangeRow<'a> = dyn FnMut(&mut Table, &mut Vec<Value>) -> Result<()> + 'a;
 
 #[derive(Debug, PartialEq)]
 pub enum Output {
@@ -55,6 +67,12 @@ pub enum Output {
     Nothing,
     TableCreated,
     IndexCreated,
+    TableDropped,
+    IndexDropped,
+    TableAltered,
+    /// IF EXISTS or IF NOT EXISTS left nothing to do. Holds what would have
+    /// been done, such as "DROP TABLE".
+    Skipped(&'static str),
     Inserted(usize),
     Updated(usize),
     Deleted(usize),
@@ -130,17 +148,53 @@ impl Database {
 
     pub fn run(&mut self, statement: Statement) -> Result<Output> {
         match statement {
-            Statement::CreateTable { name, columns } => self.create_table(name, columns),
+            Statement::CreateTable {
+                name,
+                if_not_exists,
+                ..
+            } if if_not_exists && self.tables.contains_key(&name) => {
+                Ok(Output::Skipped("CREATE TABLE"))
+            }
+            Statement::CreateTable { name, columns, .. } => self.create_table(&name, columns),
+            Statement::CreateIndex {
+                name,
+                if_not_exists,
+                ..
+            } if if_not_exists && self.find_index(&name).is_some() => {
+                Ok(Output::Skipped("CREATE INDEX"))
+            }
             Statement::CreateIndex {
                 name,
                 table,
                 column,
-            } => self.create_index(name, &table, &column),
+                unique,
+                ..
+            } => {
+                let kind = if unique {
+                    IndexKind::Unique
+                } else {
+                    IndexKind::Plain
+                };
+                self.create_index(name, &table, &column, kind)
+            }
+            Statement::DropTable { name, if_exists } => {
+                if if_exists && !self.tables.contains_key(&name) {
+                    return Ok(Output::Skipped("DROP TABLE"));
+                }
+                self.drop_table(&name)
+            }
+            Statement::DropIndex { name, if_exists } => match self.find_index(&name) {
+                Some((table, i)) => self.drop_index(&table, i),
+                None if if_exists => Ok(Output::Skipped("DROP INDEX")),
+                None => Err(Error::Query(format!("no index \"{name}\""))),
+            },
+            Statement::AlterTable { table, change } => self.alter_table(&table, change),
             Statement::Insert {
                 table,
                 columns,
                 rows,
-            } => self.insert(&table, columns, rows),
+                returning,
+            } => self.insert(&table, columns, rows, returning),
             Statement::Update {
                 table,
                 changes,
@@ -190,49 +244,200 @@ impl Database {
         self.pager.cancel_flag()
     }
 
-    fn create_table(&mut self, name: String, columns: Vec<Column>) -> Result<Output> {
-        if self.tables.contains_key(&name) {
-            return Err(Error::Query(format!("table \"{name}\" already exists")));
-        }
-        reject_duplicates(columns.iter().map(|c| c.name.as_str()))?;
+    fn create_table(&mut self, name: &str, definitions: Vec<ColumnDef>) -> Result<Output> {
+        self.check_table_is_new(name)?;
+        reject_duplicates(definitions.iter().map(|c| c.name.as_str()))?;
         let last_id = self.tables.values().map(|t| t.id).max().unwrap_or(0);
-        let table = Table {
+        let mut table = Table {
             id: last_id + 1,
-            columns,
+            columns: Vec::new(),
             indexes: Vec::new(),
             root: NONE,
             next_row: 1,
+            last_serial: 0,
         };
-        self.change(&name, table, |_, _| Ok(()))?;
+        for definition in definitions {
+            self.add_column(name, &mut table, definition)?;
+        }
+        self.change(name, table, |_, _| Ok(()))?;
         Ok(Output::TableCreated)
     }
 
-    fn create_index(&mut self, name: String, table_name: &str, column: &str) -> Result<Output> {
-        let mut all_indexes = self.tables.values().flat_map(|t| &t.indexes);
-        if all_indexes.any(|i| i.name == name) {
+    fn check_table_is_new(&self, name: &str) -> Result<()> {
+        if self.tables.contains_key(name) {
+            return Err(Error::Query(format!("table \"{name}\" already exists")));
+        }
+        Ok(())
+    }
+
+    /// Adds a column to the description of a table, and an empty index if its
+    /// values must be unique.
+    fn add_column(&self, name: &str, table: &mut Table, definition: ColumnDef) -> Result<()> {
+        let mut column = Column {
+            name: definition.name,
+            data_type: definition.data_type,
+            not_null: definition.not_null,
+            default: Value::Null,
+            serial: definition.serial,
+        };
+        if let Some(default) = definition.default {
+            column.default = convert(bind(&default, &[])?.0.eval(&[])?, &column)?;
+        }
+        if column.serial && table.columns.iter().any(|c| c.serial) {
+            return Err(Error::Query("a table can have one SERIAL column".into()));
+        }
+        let base = match definition.key {
+            IndexKind::Plain => None,
+            IndexKind::Unique => Some(format!("{name}_{}_key", column.name)),
+            IndexKind::Primary => Some(format!("{name}_pkey")),
+        };
+        if let Some(base) = base {
+            let is_primary = |i: &Index| i.kind == IndexKind::Primary;
+            if definition.key == IndexKind::Primary && table.indexes.iter().any(is_primary) {
+                return Err(Error::Query("a table can have one PRIMARY KEY".into()));
+            }
+            // Add a number if the name is taken.
+            let mut names = std::iter::once(base.clone())
+                .chain((1..).map(|n| format!("{base}{n}")))
+                .filter(|name| self.find_index(name).is_none());
+            table.indexes.push(Index {
+                name: names.next().unwrap_or(base), // the names never end
+                column: table.columns.len(),
+                kind: definition.key,
+                root: NONE,
+            });
+        }
+        table.columns.push(column);
+        Ok(())
+    }
+
+    /// The table of an index, and its position there.
+    fn find_index(&self, name: &str) -> Option<(String, usize)> {
+        self.tables.iter().find_map(|(table_name, table)| {
+            let i = table.indexes.iter().position(|i| i.name == name)?;
+            Some((table_name.clone(), i))
+        })
+    }
+
+    fn create_index(
+        &mut self,
+        name: String,
+        table_name: &str,
+        column: &str,
+        kind: IndexKind,
+    ) -> Result<Output> {
+        if self.find_index(&name).is_some() {
             return Err(Error::Query(format!("index \"{name}\" already exists")));
         }
         let table = self.table(table_name)?.clone();
         let column = column_index(column, &table.columns)?;
         self.change(table_name, table, |pager, table| {
-            let mut root = NONE;
-            let mut cursor = Cursor::seek(pager, table.root, &[])?;
-            while let Some((id, row)) = cursor.next(pager)? {
-                let row = decode_row(&row, table.columns.len())?;
-                let key = entry_key(&row[column], decode_id(&id)?);
-                btree::insert(pager, &mut root, &key, &[])?;
-            }
-            table.indexes.push(Index { name, column, root });
-            Ok(())
+            table.indexes.push(Index {
+                name,
+                column,
+                kind,
+                root: NONE,
+            });
+            fill_index(pager, table_name, table, table.indexes.len() - 1)
         })?;
         Ok(Output::IndexCreated)
+    }
+
+    fn drop_table(&mut self, name: &str) -> Result<Output> {
+        let table = self.table(name)?.clone();
+        self.save(|pager, catalog| {
+            for index in &table.indexes {
+                btree::clear(pager, index.root)?;
+            }
+            btree::clear(pager, table.root)?;
+            btree::delete(pager, catalog, &table.id.to_be_bytes())
+        })?;
+        self.tables.remove(name);
+        Ok(Output::TableDropped)
+    }
+
+    fn drop_index(&mut self, table_name: &str, i: usize) -> Result<Output> {
+        let table = self.table(table_name)?.clone();
+        if table.indexes[i].kind == IndexKind::Primary {
+            return Err(Error::Query(format!(
+                "index \"{}\" belongs to the PRIMARY KEY of \"{table_name}\"",
+                table.indexes[i].name
+            )));
+        }
+        self.change(table_name, table, |pager, table| {
+            btree::clear(pager, table.indexes.remove(i).root)
+        })?;
+        Ok(Output::IndexDropped)
+    }
+
+    fn alter_table(&mut self, name: &str, change: TableChange) -> Result<Output> {
+        let mut table = self.table(name)?.clone();
+        let check_is_new = |table: &Table, column: &str| {
+            if table.columns.iter().any(|c| c.name == *column) {
+                return Err(Error::Query(format!("column \"{column}\" already exists")));
+            }
+            Ok(())
+        };
+        match change {
+            TableChange::AddColumn(definition) => {
+                check_is_new(&table, &definition.name)?;
+                let indexes = table.indexes.len();
+                self.add_column(name, &mut table, definition)?;
+                self.change(name, table, |pager, table| {
+                    let i = table.columns.len() - 1;
+                    rewrite_rows(pager, table, i, &mut |table, row| {
+                        row.push(table.value_or_default(i, None)?);
+                        check_not_null(row, &table.columns)
+                    })?;
+                    (indexes..table.indexes.len())
+                        .try_for_each(|new| fill_index(pager, name, table, new))
+                })?;
+            }
+            TableChange::DropColumn(column) => {
+                let i = column_index(&column, &table.columns)?;
+                if table.columns.len() == 1 {
+                    return Err(Error::Query(
+                        "this is the only column; drop the table instead".into(),
+                    ));
+                }
+                self.change(name, table, |pager, table| {
+                    for index in table.indexes.extract_if(.., |index| index.column == i) {
+                        btree::clear(pager, index.root)?;
+                    }
+                    for index in &mut table.indexes {
+                        index.column -= usize::from(index.column > i);
+                    }
+                    let width = table.columns.len();
+                    if table.columns.remove(i).serial {
+                        table.last_serial = 0;
+                    }
+                    rewrite_rows(pager, table, width, &mut |_, row| {
+                        row.remove(i);
+                        Ok(())
+                    })
+                })?;
+            }
+            TableChange::RenameColumn { from, to } => {
+                let i = column_index(&from, &table.columns)?;
+                check_is_new(&table, &to)?;
+                table.columns[i].name = to;
+                self.change(name, table, |_, _| Ok(()))?;
+            }
+            TableChange::RenameTable(new_name) => {
+                self.check_table_is_new(&new_name)?;
+                self.change(&new_name, table, |_, _| Ok(()))?;
+                self.tables.remove(name);
+            }
+        }
+        Ok(Output::TableAltered)
     }
 
     fn insert(
         &mut self,
         table_name: &str,
         names: Option<Vec<String>>,
-        rows: Vec<Vec<Expr>>,
+        rows: Vec<Vec<Option<Expr>>>,
+        returning: Option<SelectList>,
     ) -> Result<Output> {
         let table = self.table(table_name)?.clone();
 
@@ -247,11 +452,24 @@ impl Database {
                     .collect::<Result<_>>()?
             }
         };
+        let returning = match &returning {
+            None => None,
+            Some(list) => {
+                let scope = scope_of(table_name, &table);
+                let aggregates = None;
+                let mut binder = Binder {
+                    scope: &scope,
+                    aggregates,
+                };
+                Some(bind_output(list, &mut binder)?)
+            }
+        };
 
         let count = rows.len();
+        let mut returned = Vec::new();
         self.change(table_name, table, |pager, table| {
             for values in rows {
-                let row = build_row(values, &targets, &table.columns)?;
+                let row = build_row(values, &targets, table)?;
                 let id = table.next_row;
                 table.next_row += 1;
                 btree::insert(pager, &mut table.root, &id.to_be_bytes(), &encode_row(&row))?;
@@ -259,10 +477,23 @@ impl Database {
                     let key = entry_key(&row[index.column], id);
                     btree::insert(pager, &mut index.root, &key, &[])?;
                 }
+                for index in &table.indexes {
+                    check_unique(pager, table_name, table, index, &row[index.column], id)?;
+                }
+                if let Some((_, output)) = &returning {
+                    let values = output.iter().map(|expr| expr.eval(&row));
+                    returned.push(values.collect::<Result<Vec<_>>>()?);
+                }
             }
             Ok(())
         })?;
-        Ok(Output::Inserted(count))
+        Ok(match returning {
+            None => Output::Inserted(count),
+            Some((columns, _)) => Output::Rows {
+                columns,
+                rows: returned,
+            },
+        })
     }
 
     fn update(
@@ -288,6 +519,8 @@ impl Database {
             // row ahead of the search and change it twice.
             let ids = matching_ids(pager, table, &filter)?;
             count = ids.len();
+            // Checked at the end: `SET id = id + 1` makes rows equal for a while.
+            let mut to_check = Vec::new();
             for id in ids {
                 let old = read_row(pager, table, id)?;
                 let mut new = old.clone();
@@ -295,15 +528,29 @@ impl Database {
                     new[*i] = convert(expr.eval(&old)?, &table.columns[*i])?;
                 }
                 check_not_null(&new, &table.columns)?;
+                for (i, _) in &new_values {
+                    table.note_serial(*i, &new[*i]);
+                }
                 btree::insert(pager, &mut table.root, &id.to_be_bytes(), &encode_row(&new))?;
-                for index in &mut table.indexes {
+                for (i, index) in table.indexes.iter_mut().enumerate() {
                     let old_key = entry_key(&old[index.column], id);
                     let new_key = entry_key(&new[index.column], id);
                     if old_key != new_key {
                         delete_entry(pager, index, &old_key)?;
                         btree::insert(pager, &mut index.root, &new_key, &[])?;
                     }
+                    // Not only if the keys differ: the end of a long text is
+                    // not in its key.
+                    let (old, new) = (&old[index.column], &new[index.column]);
+                    if index.kind != IndexKind::Plain && old != new {
+                        to_check.push((i, id));
+                    }
                 }
+            }
+            for (i, id) in to_check {
+                let index = &table.indexes[i];
+                let row = read_row(pager, table, id)?;
+                check_unique(pager, table_name, table, index, &row[index.column], id)?;
             }
             Ok(())
         })?;
@@ -369,20 +616,7 @@ impl Database {
             scope: &scope,
             aggregates: Some(Vec::new()),
         };
-        let mut names = Vec::new();
-        let mut output = Vec::new();
-        match &select.columns {
-            None => {
-                names.extend(all_columns.iter().map(|c| c.name.clone()));
-                output.extend((0..all_columns.len()).map(Bound::Column));
-            }
-            Some(items) => {
-                for item in items {
-                    names.push(output_name(item));
-                    output.push(binder.bind(&item.expr)?.0);
-                }
-            }
-        }
+        let (names, mut output) = bind_output(&select.columns, &mut binder)?;
         let mut having = match &select.having {
             Some(having) => Some(binder.bind_bool(having)?),
             None => None,
@@ -391,6 +625,11 @@ impl Database {
         for item in &select.order_by {
             let expr = find_alias(&item.expr, &select).unwrap_or(&item.expr);
             let expr = not_fixed(binder.bind(expr)?.0, "ORDER BY")?;
+            if select.distinct && !output.contains(&expr) {
+                return Err(Error::Query(
+                    "with DISTINCT, ORDER BY can only use what is selected".into(),
+                ));
+            }
             order.push((expr, item.descending));
         }
 
@@ -414,6 +653,9 @@ impl Database {
             if is_grouped {
                 lines.push("group".into());
             }
+            if select.distinct {
+                lines.push("distinct".into());
+            }
             if !order.is_empty() {
                 lines.push("sort".into());
             }
@@ -424,6 +666,7 @@ impl Database {
         }
 
         let mut found = Collector::new(output, order, limit, offset);
+        found.seen = select.distinct.then(HashSet::new);
         let pager = &mut self.pager;
         if limit == Some(0) {
             // Nothing to look for.
@@ -468,9 +711,22 @@ impl Database {
             }
             for index in &table.indexes {
                 let mut entries = 0;
+                let mut last = Vec::new();
                 let mut cursor = Cursor::seek(pager, index.root, &[])?;
-                while cursor.next(pager)?.is_some() {
+                while let Some((key, _)) = cursor.next(pager)? {
                     entries += 1;
+                    let value = entry_value(&key);
+                    if index.kind != IndexKind::Plain
+                        && value == last
+                        && value != NULL_KEY
+                        && is_exact(value)
+                    {
+                        return Err(Error::Corrupt(format!(
+                            "index \"{}\" has a value twice",
+                            index.name
+                        )));
+                    }
+                    last = value.to_vec();
                 }
                 if entries != rows {
                     return Err(Error::Corrupt(format!(
@@ -527,24 +783,29 @@ impl Database {
         self.tables.get(name).ok_or_else(|| no_table(name))
     }
 
-    /// Runs `work` on a copy of the table and keeps the result, or nothing at
-    /// all if any step fails.
+    /// Runs `work` on a copy of a table and stores the result under `name`,
+    /// or changes nothing at all if any step fails.
     fn change(
         &mut self,
         name: &str,
         mut table: Table,
         work: impl FnOnce(&mut Pager, &mut Table) -> Result<()>,
     ) -> Result<()> {
+        self.save(|pager, catalog| {
+            work(pager, &mut table)?;
+            let description = encode_table(name, &table);
+            btree::insert(pager, catalog, &table.id.to_be_bytes(), &description)
+        })?;
+        self.tables.insert(name.to_string(), table);
+        Ok(())
+    }
+
+    /// Runs `work` on the pages and the root of the catalog. Keeps all that it
+    /// did, or nothing if it fails.
+    fn save<T>(&mut self, work: impl FnOnce(&mut Pager, &mut PageId) -> Result<T>) -> Result<T> {
         let pager = &mut self.pager;
         let mut catalog = self.catalog_root;
-        let done = work(pager, &mut table).and_then(|()| {
-            let description = encode_table(name, &table);
-            btree::insert(pager, &mut catalog, &table.id.to_be_bytes(), &description)
-        });
-        if let Err(e) = done {
-            pager.undo_statement();
-            return Err(e);
-        }
+        let done = work(pager, &mut catalog).inspect_err(|_| pager.undo_statement())?;
         if self.before_begin.is_some() {
             pager.finish_statement();
         } else if let Err(e) = pager.commit(catalog) {
@@ -552,9 +813,124 @@ impl Database {
             return Err(e);
         }
         self.catalog_root = catalog;
-        self.tables.insert(name.to_string(), table);
-        Ok(())
+        Ok(done)
     }
+}
+
+impl Table {
+    /// What column `i` of a new row gets when `value` was given, or none.
+    fn value_or_default(&mut self, i: usize, value: Option<Value>) -> Result<Value> {
+        let column = &self.columns[i];
+        match value {
+            None if column.serial => {
+                let next = self.last_serial.checked_add(1);
+                self.last_serial = next.ok_or_else(|| {
+                    Error::Query(format!("column \"{}\" has no number left", column.name))
+                })?;
+                Ok(Value::Int(self.last_serial))
+            }
+            None => Ok(column.default.clone()),
+            Some(value) => {
+                self.note_serial(i, &value);
+                Ok(value)
+            }
+        }
+    }
+
+    /// Keeps later automatic numbers above one that was given by hand.
+    fn note_serial(&mut self, i: usize, value: &Value) {
+        if let Value::Int(n) = value
+            && self.columns[i].serial
+        {
+            self.last_serial = self.last_serial.max(*n);
+        }
+    }
+}
+
+/// Replaces every row, which so far has `width` columns.
+fn rewrite_rows(
+    pager: &mut Pager,
+    table: &mut Table,
+    width: usize,
+    change: &mut ChangeRow,
+) -> Result<()> {
+    // The old tree stays as it is while the new one grows.
+    let old_root = std::mem::replace(&mut table.root, NONE);
+    let mut cursor = Cursor::seek(pager, old_root, &[])?;
+    while let Some((id, row)) = cursor.next(pager)? {
+        let mut row = decode_row(&row, width)?;
+        change(table, &mut row)?;
+        btree::insert(pager, &mut table.root, &id, &encode_row(&row))?;
+    }
+    btree::clear(pager, old_root)
+}
+
+/// Adds all rows to index `i`, which is empty.
+fn fill_index(pager: &mut Pager, name: &str, table: &mut Table, i: usize) -> Result<()> {
+    let column = table.indexes[i].column;
+    let mut cursor = Cursor::seek(pager, table.root, &[])?;
+    while let Some((id, row)) = cursor.next(pager)? {
+        let row = decode_row(&row, table.columns.len())?;
+        let id = decode_id(&id)?;
+        let key = entry_key(&row[column], id);
+        btree::insert(pager, &mut table.indexes[i].root, &key, &[])?;
+        check_unique(pager, name, table, &table.indexes[i], &row[column], id)?;
+    }
+    Ok(())
+}
+
+/// Fails if the index must be unique and another row than `id` has the value.
+fn check_unique(
+    pager: &mut Pager,
+    table_name: &str,
+    table: &Table,
+    index: &Index,
+    value: &Value,
+    id: u64,
+) -> Result<()> {
+    if index.kind == IndexKind::Plain || *value == Value::Null {
+        return Ok(());
+    }
+    let wanted = index_key(value);
+    let mut cursor = Cursor::seek(pager, index.root, &wanted)?;
+    while let Some((key, _)) = cursor.next(pager)? {
+        let found = entry_value(&key);
+        if found != wanted {
+            break;
+        }
+        let other = decode_id(&key[found.len()..])?;
+        // Long texts with the same beginning have the same key.
+        if other != id
+            && (is_exact(found) || read_row(pager, table, other)?[index.column] == *value)
+        {
+            let mut shown: String = value.to_string().chars().take(50).collect();
+            if shown.len() < value.to_string().len() {
+                shown.push_str("...");
+            }
+            return Err(Error::NotUnique(format!(
+                "\"{table_name}\" already has a row with {} = {shown}",
+                table.columns[index.column].name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The names and values of the result columns.
+fn bind_output(list: &SelectList, binder: &mut Binder) -> Result<(Vec<String>, Vec<Bound>)> {
+    let Some(items) = list else {
+        let columns = binder.scope.iter().flat_map(|t| t.columns);
+        let names: Vec<String> = columns.map(|c| c.name.clone()).collect();
+        let values = (0..names.len()).map(Bound::Column).collect();
+        return Ok((names, values));
+    };
+    let mut names = Vec::new();
+    let mut values = Vec::new();
+    for item in items {
+        names.push(output_name(item));
+        values.push(binder.bind(&item.expr)?.0);
+    }
+    Ok((names, values))
 }
 
 /// The tables of a query, each with its place in the long row.
@@ -644,6 +1020,8 @@ struct Collector {
     offset: usize,
     /// The values to sort by, and the row.
     rows: Vec<(Vec<Value>, Vec<Value>)>,
+    /// For DISTINCT, all rows so far.
+    seen: Option<HashSet<Vec<u8>>>,
 }
 
 impl Collector {
@@ -653,13 +1031,13 @@ impl Collector {
         limit: Option<usize>,
         offset: usize,
     ) -> Collector {
-        let rows = Vec::new();
         Collector {
             output,
             order,
             limit,
             offset,
-            rows,
+            rows: Vec::new(),
+            seen: None,
         }
     }
 
@@ -670,12 +1048,17 @@ impl Collector {
     }
 
     fn add(&mut self, row: &[Value]) -> Result<ControlFlow<()>> {
+        let output = self.output.iter();
+        let values: Vec<Value> = output.map(|expr| expr.eval(row)).collect::<Result<_>>()?;
+        if let Some(seen) = &mut self.seen
+            && !seen.insert(distinct_key(&values))
+        {
+            return Ok(ControlFlow::Continue(()));
+        }
         let order = self.order.iter();
         let keys = order
             .map(|(expr, _)| expr.eval(row))
             .collect::<Result<_>>()?;
-        let output = self.output.iter();
-        let values = output.map(|expr| expr.eval(row)).collect::<Result<_>>()?;
         self.rows.push((keys, values));
 
         let needed = self.needed();
@@ -738,7 +1121,11 @@ fn delete_entry(pager: &mut Pager, index: &mut Index, key: &[u8]) -> Result<()> 
     }
 }
 
-fn build_row(values: Vec<Expr>, targets: &[usize], columns: &[Column]) -> Result<Vec<Value>> {
+fn build_row(
+    values: Vec<Option<Expr>>,
+    targets: &[usize],
+    table: &mut Table,
+) -> Result<Vec<Value>> {
     if values.len() != targets.len() {
         return Err(Error::Query(format!(
             "expected {} values, got {}",
@@ -746,22 +1133,27 @@ fn build_row(values: Vec<Expr>, targets: &[usize], columns: &[Column]) -> Result
             values.len()
         )));
     }
-    let mut row = vec![Value::Null; columns.len()];
+    let mut given = vec![None; table.columns.len()];
     for (value, i) in values.into_iter().zip(targets) {
         let value = match value {
-            Expr::Literal(value) => value,
-            expr => bind(&expr, &[])?.0.eval(&[])?, // such as 2 * 3
+            None => continue, // DEFAULT
+            Some(Expr::Literal(value)) => value,
+            Some(expr) => bind(&expr, &[])?.0.eval(&[])?, // such as 2 * 3
         };
-        row[*i] = convert(value, &columns[*i])?;
+        given[*i] = Some(convert(value, &table.columns[*i])?);
     }
-    check_not_null(&row, columns)?;
+    let given = given.into_iter().enumerate();
+    let row: Vec<Value> = given
+        .map(|(i, value)| table.value_or_default(i, value))
+        .collect::<Result<_>>()?;
+    check_not_null(&row, &table.columns)?;
     Ok(row)
 }
 
 fn check_not_null(row: &[Value], columns: &[Column]) -> Result<()> {
     for (value, column) in row.iter().zip(columns) {
         if column.not_null && *value == Value::Null {
-            return Err(Error::Query(format!(
+            return Err(Error::IsNull(format!(
                 "column \"{}\" cannot be NULL",
                 column.name
             )));

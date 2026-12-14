@@ -306,7 +306,11 @@ impl Worker {
             self.shared.cancel_flag.store(false, Ordering::Relaxed);
         }
         let columns = match &statement {
-            Statement::Select(_) | Statement::Explain(_) => self.db.describe(&statement, &[], view),
+            Statement::Select(_)
+            | Statement::Explain(_)
+            | Statement::Insert {
+                returning: Some(_), ..
+            } => self.db.describe(&statement, &[], view),
             _ => Ok(Description {
                 parameters: Vec::new(),
                 columns: None,

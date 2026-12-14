@@ -100,6 +100,27 @@ fn steps() -> Vec<Vec<String>> {
             "COMMIT",
         ]),
         step(&["DELETE FROM t WHERE n = 12"]),
+        step(&["ALTER TABLE t ADD id SERIAL PRIMARY KEY"]),
+        step(&["UPDATE t SET id = id + 1"]),
+        step(&[
+            "BEGIN",
+            "ALTER TABLE t ADD code TEXT DEFAULT 'same'",
+            "CREATE UNIQUE INDEX u ON t (code)", // fails halfway and is undone
+            "DROP TABLE other",
+            "CREATE TABLE other (a TEXT UNIQUE)",
+            "COMMIT",
+        ]),
+        step(&["DROP INDEX i"]),
+        step(&["BEGIN", "DROP TABLE t", "ROLLBACK"]),
+        step(&["ALTER TABLE t RENAME TO t2"]),
+        step(&["DROP TABLE other"]),
+        step(&[
+            "BEGIN",
+            "ALTER TABLE t2 DROP code",
+            "ALTER TABLE t2 DROP id",
+            "COMMIT",
+        ]),
+        step(&["ALTER TABLE t2 RENAME TO t"]),
         step(&[
             "BEGIN",
             "DELETE FROM t",
@@ -116,6 +137,7 @@ fn run(db: &mut Database, step: &[String]) -> Result<(), Error> {
     for sql in step {
         match db.execute(sql) {
             Err(Error::Query(m)) if m == "division by zero" => {}
+            Err(Error::NotUnique(_)) => {}
             result => drop(result?),
         }
     }
@@ -125,15 +147,17 @@ fn run(db: &mut Database, step: &[String]) -> Result<(), Error> {
 /// Everything in the database. Panics if an index disagrees with its table.
 fn dump(db: &mut Database) -> Vec<String> {
     db.check().unwrap();
-    let mut lines: Vec<String> = db.tables().keys().cloned().collect();
-    let Some(table) = db.tables().get("t") else {
-        return lines;
-    };
-    lines.push(format!("{} indexes", table.indexes.len()));
-    let Output::Rows { rows, .. } = db.execute("SELECT n, s FROM t").unwrap() else {
-        panic!("no rows")
-    };
-    lines.extend(rows.iter().map(|row| format!("{} {}", row[0], row[1])));
+    let mut lines = Vec::new();
+    for (name, table) in db.tables().clone() {
+        lines.push(format!("{name} {:?}", table.columns));
+        let indexes = table.indexes.iter();
+        lines.extend(indexes.map(|i| format!("{} {} {:?}", i.name, i.column, i.kind)));
+        let Output::Rows { rows, .. } = db.execute(&format!("SELECT * FROM {name}")).unwrap()
+        else {
+            panic!("no rows")
+        };
+        lines.extend(rows.iter().map(|row| format!("{row:?}")));
+    }
     lines
 }
 

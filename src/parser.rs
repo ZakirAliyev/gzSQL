@@ -2,8 +2,8 @@
 //! precedence comes from which function calls which (OR -> AND -> NOT -> compare -> + - -> * /).
 
 use crate::ast::{
-    AggregateFunction, Column, ColumnName, CompareOp, Expr, Join, MathOp, OrderBy, Select,
-    SelectItem, Statement, TableName,
+    AggregateFunction, ColumnDef, ColumnName, CompareOp, Expr, IndexKind, Join, MathOp, OrderBy,
+    Select, SelectItem, SelectList, Statement, TableChange, TableName,
 };
 use crate::error::{Error, Result};
 use crate::lexer::{Token, tokenize};
@@ -13,8 +13,8 @@ use crate::value::{DataType, Value};
 const MAX_DEPTH: usize = 200;
 
 const RESERVED: &[&str] = &[
-    "and", "create", "false", "from", "insert", "into", "is", "not", "null", "or", "select",
-    "table", "true", "values", "where",
+    "and", "case", "create", "distinct", "false", "from", "insert", "into", "is", "not", "null",
+    "or", "select", "table", "true", "values", "where",
 ];
 
 /// Words that may follow a table in FROM, so they are not read as its alias.
@@ -60,11 +60,18 @@ impl Parser<'_> {
         if self.eat_word("create") {
             if self.eat_word("table") {
                 self.create_table()
+            } else if self.eat_word("unique") {
+                self.expect_word("index")?;
+                self.create_index(true)
             } else if self.eat_word("index") {
-                self.create_index()
+                self.create_index(false)
             } else {
                 Err(self.unexpected("TABLE or INDEX"))
             }
+        } else if self.eat_word("drop") {
+            self.drop()
+        } else if self.eat_word("alter") {
+            self.alter_table()
         } else if self.eat_word("insert") {
             self.insert()
         } else if self.eat_word("select") {
@@ -99,26 +106,121 @@ impl Parser<'_> {
     }
 
     fn create_table(&mut self) -> Result<Statement> {
+        let if_not_exists = self.if_not_exists()?;
         let name = self.name()?;
         self.expect(Token::LParen, "(")?;
-        let columns = self.comma_list(|p| {
-            let name = p.name()?;
-            let data_type = p.data_type()?;
-            let not_null = p.eat_word("not");
-            if not_null {
-                p.expect_word("null")?;
-            }
-            Ok(Column {
-                name,
-                data_type,
-                not_null,
-            })
-        })?;
+        let columns = self.comma_list(Self::column_def)?;
         self.expect(Token::RParen, ")")?;
-        Ok(Statement::CreateTable { name, columns })
+        Ok(Statement::CreateTable {
+            name,
+            columns,
+            if_not_exists,
+        })
     }
 
-    fn create_index(&mut self) -> Result<Statement> {
+    fn if_not_exists(&mut self) -> Result<bool> {
+        let found = self.eat_word("if");
+        if found {
+            self.expect_word("not")?;
+            self.expect_word("exists")?;
+        }
+        Ok(found)
+    }
+
+    fn if_exists(&mut self) -> Result<bool> {
+        let found = self.eat_word("if");
+        if found {
+            self.expect_word("exists")?;
+        }
+        Ok(found)
+    }
+
+    fn column_def(&mut self) -> Result<ColumnDef> {
+        // Other databases allow `PRIMARY KEY (a, b)` after the columns.
+        if (self.peek_word(0, "primary") && self.peek_word(1, "key"))
+            || (self.peek_word(0, "unique")
+                && self.tokens.get(self.pos + 1) == Some(&Token::LParen))
+        {
+            return Err(Error::Syntax(
+                "write PRIMARY KEY or UNIQUE after the type of its column".into(),
+            ));
+        }
+        let name = self.name()?;
+        let serial = self.eat_word("serial");
+        let mut column = ColumnDef {
+            name,
+            data_type: if serial {
+                DataType::Int
+            } else {
+                self.data_type()?
+            },
+            not_null: serial,
+            default: None,
+            serial,
+            key: IndexKind::Plain,
+        };
+        loop {
+            if self.eat_word("not") {
+                self.expect_word("null")?;
+                column.not_null = true;
+            } else if self.eat_word("primary") {
+                self.expect_word("key")?;
+                column.key = IndexKind::Primary;
+                column.not_null = true;
+            } else if self.eat_word("unique") {
+                if column.key == IndexKind::Plain {
+                    column.key = IndexKind::Unique;
+                }
+            } else if !serial && column.default.is_none() && self.eat_word("default") {
+                // Not `or_expr`: the NOT of a following NOT NULL is not part of it.
+                column.default = Some(self.sum()?);
+            } else {
+                return Ok(column);
+            }
+        }
+    }
+
+    fn drop(&mut self) -> Result<Statement> {
+        if self.eat_word("table") {
+            let if_exists = self.if_exists()?;
+            let name = self.name()?;
+            Ok(Statement::DropTable { name, if_exists })
+        } else if self.eat_word("index") {
+            let if_exists = self.if_exists()?;
+            let name = self.name()?;
+            Ok(Statement::DropIndex { name, if_exists })
+        } else {
+            Err(self.unexpected("TABLE or INDEX"))
+        }
+    }
+
+    fn alter_table(&mut self) -> Result<Statement> {
+        self.expect_word("table")?;
+        let table = self.name()?;
+        let change = if self.eat_word("add") {
+            self.eat_word("column");
+            TableChange::AddColumn(self.column_def()?)
+        } else if self.eat_word("drop") {
+            self.eat_word("column");
+            TableChange::DropColumn(self.name()?)
+        } else if self.eat_word("rename") {
+            if self.eat_word("to") {
+                TableChange::RenameTable(self.name()?)
+            } else {
+                self.eat_word("column");
+                let from = self.name()?;
+                self.expect_word("to")?;
+                let to = self.name()?;
+                TableChange::RenameColumn { from, to }
+            }
+        } else {
+            return Err(self.unexpected("ADD, DROP or RENAME"));
+        };
+        Ok(Statement::AlterTable { table, change })
+    }
+
+    fn create_index(&mut self, unique: bool) -> Result<Statement> {
+        let if_not_exists = self.if_not_exists()?;
         let name = self.name()?;
         self.expect_word("on")?;
         let table = self.name()?;
@@ -129,6 +231,8 @@ impl Parser<'_> {
             name,
             table,
             column,
+            unique,
+            if_not_exists,
         })
     }
 
@@ -145,31 +249,48 @@ impl Parser<'_> {
         self.expect_word("values")?;
         let rows = self.comma_list(|p| {
             p.expect(Token::LParen, "(")?;
-            let row = p.comma_list(Self::or_expr)?;
+            let row = p.comma_list(|p| {
+                if p.eat_word("default") {
+                    Ok(None)
+                } else {
+                    p.or_expr().map(Some)
+                }
+            })?;
             p.expect(Token::RParen, ")")?;
             Ok(row)
         })?;
+        let returning = if self.eat_word("returning") {
+            Some(self.select_list()?)
+        } else {
+            None
+        };
         Ok(Statement::Insert {
             table,
             columns,
             rows,
+            returning,
         })
     }
 
+    fn select_list(&mut self) -> Result<SelectList> {
+        if self.eat(&Token::Star) {
+            return Ok(None);
+        }
+        let items = self.comma_list(|p| {
+            let expr = p.or_expr()?;
+            let alias = if p.eat_word("as") {
+                Some(p.name()?)
+            } else {
+                None
+            };
+            Ok(SelectItem { expr, alias })
+        })?;
+        Ok(Some(items))
+    }
+
     fn select(&mut self) -> Result<Select> {
-        let columns = if self.eat(&Token::Star) {
-            None
-        } else {
-            Some(self.comma_list(|p| {
-                let expr = p.or_expr()?;
-                let alias = if p.eat_word("as") {
-                    Some(p.name()?)
-                } else {
-                    None
-                };
-                Ok(SelectItem { expr, alias })
-            })?)
-        };
+        let distinct = self.eat_word("distinct");
+        let columns = self.select_list()?;
         // Programs send `SELECT 1` to see if the database answers.
         let from = if columns.is_some() && !self.eat_word("from") {
             None
@@ -220,6 +341,7 @@ impl Parser<'_> {
             }
         }
         Ok(Select {
+            distinct,
             columns,
             from,
             joins,
@@ -352,6 +474,41 @@ impl Parser<'_> {
                 negated,
             });
         }
+        let negated = self.peek_word(0, "not")
+            && ["like", "in", "between"]
+                .iter()
+                .any(|w| self.peek_word(1, w));
+        self.pos += usize::from(negated);
+        let expr = Box::new(left);
+        if self.eat_word("like") {
+            let pattern = Box::new(self.sum()?);
+            return Ok(Expr::Like {
+                expr,
+                pattern,
+                negated,
+            });
+        }
+        if self.eat_word("in") {
+            self.expect(Token::LParen, "(")?;
+            let list = self.comma_list(|p| p.nested(Self::or_expr))?;
+            self.expect(Token::RParen, ")")?;
+            return Ok(Expr::In {
+                expr,
+                list,
+                negated,
+            });
+        }
+        if self.eat_word("between") {
+            let low = Box::new(self.sum()?);
+            self.expect_word("and")?;
+            let high = Box::new(self.sum()?);
+            return Ok(Expr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            });
+        }
         let op = match self.peek() {
             Some(Token::Eq) => CompareOp::Eq,
             Some(Token::NotEq) => CompareOp::NotEq,
@@ -359,11 +516,40 @@ impl Parser<'_> {
             Some(Token::LtEq) => CompareOp::LtEq,
             Some(Token::Gt) => CompareOp::Gt,
             Some(Token::GtEq) => CompareOp::GtEq,
-            _ => return Ok(left),
+            _ => return Ok(*expr),
         };
         self.pos += 1;
         let right = self.sum()?;
-        Ok(Expr::Compare(Box::new(left), op, Box::new(right)))
+        Ok(Expr::Compare(expr, op, Box::new(right)))
+    }
+
+    /// Reads the rest of `CASE [x] WHEN y THEN z ... [ELSE z] END`.
+    fn case(&mut self) -> Result<Expr> {
+        let operand = if self.peek_word(0, "when") {
+            None
+        } else {
+            Some(Box::new(self.nested(Self::or_expr)?))
+        };
+        let mut branches = Vec::new();
+        while self.eat_word("when") {
+            let when = self.nested(Self::or_expr)?;
+            self.expect_word("then")?;
+            branches.push((when, self.nested(Self::or_expr)?));
+        }
+        if branches.is_empty() {
+            return Err(self.unexpected("WHEN"));
+        }
+        let otherwise = if self.eat_word("else") {
+            Some(Box::new(self.nested(Self::or_expr)?))
+        } else {
+            None
+        };
+        self.expect_word("end")?;
+        Ok(Expr::Case {
+            operand,
+            branches,
+            otherwise,
+        })
     }
 
     fn sum(&mut self) -> Result<Expr> {
@@ -418,6 +604,9 @@ impl Parser<'_> {
                 },
             };
         }
+        if self.eat_word("case") {
+            return self.case();
+        }
         if let Some(function) = self.function_name()? {
             return self.aggregate(function);
         }
@@ -455,13 +644,19 @@ impl Parser<'_> {
     }
 
     fn aggregate(&mut self, function: AggregateFunction) -> Result<Expr> {
-        let argument = if function == AggregateFunction::Count && self.eat(&Token::Star) {
+        let distinct = self.eat_word("distinct");
+        let is_count = function == AggregateFunction::Count && !distinct;
+        let argument = if is_count && self.eat(&Token::Star) {
             None
         } else {
             Some(Box::new(self.nested(Self::or_expr)?))
         };
         self.expect(Token::RParen, ")")?;
-        Ok(Expr::Aggregate(function, argument))
+        Ok(Expr::Aggregate {
+            function,
+            distinct,
+            argument,
+        })
     }
 
     fn literal(&mut self) -> Result<Value> {
@@ -549,8 +744,14 @@ impl Parser<'_> {
         found
     }
 
+    /// Whether `word` stands `ahead` tokens after the next one.
+    fn peek_word(&self, ahead: usize, word: &str) -> bool {
+        let token = self.tokens.get(self.pos + ahead);
+        matches!(token, Some(Token::Word(w)) if w.eq_ignore_ascii_case(word))
+    }
+
     fn eat_word(&mut self, word: &str) -> bool {
-        let found = matches!(self.peek(), Some(Token::Word(w)) if w.eq_ignore_ascii_case(word));
+        let found = self.peek_word(0, word);
         self.pos += usize::from(found);
         found
     }
@@ -634,6 +835,33 @@ mod tests {
     }
 
     #[test]
+    fn conditions_bind_tighter_than_not_and_and() {
+        assert_eq!(
+            filter("NOT a LIKE b AND c"),
+            filter("(NOT (a LIKE b)) AND c")
+        );
+        assert_eq!(
+            filter("a BETWEEN 1 AND 2 + 3 AND b NOT IN (1, 2) OR c"),
+            filter("((a BETWEEN 1 AND (2 + 3)) AND (b NOT IN (1, 2))) OR c")
+        );
+        assert_ne!(filter("a NOT LIKE b"), filter("a LIKE b"));
+    }
+
+    #[test]
+    fn reads_column_rules_in_any_order() {
+        let parsed = |sql: &str| parse(sql).unwrap().unwrap();
+        assert_eq!(
+            parsed("CREATE TABLE t (a INT DEFAULT -1 + 2 NOT NULL UNIQUE, b INT PRIMARY KEY)"),
+            parsed(
+                "CREATE TABLE t (a INT UNIQUE NOT NULL DEFAULT -1 + 2, b INT NOT NULL PRIMARY KEY)"
+            ),
+        );
+        // New keywords did not become forbidden names.
+        parsed("CREATE TABLE t (key INT, default INT, unique INT, serial SERIAL, end INT)");
+        parsed("SELECT key, default, like, in, end, when FROM t WHERE between IN (end)");
+    }
+
+    #[test]
     fn multiplication_binds_tighter_than_addition() {
         assert_eq!(filter("a + b * 2 > c"), filter("(a + (b * 2)) > c"));
         assert_ne!(filter("a + b * 2 > c"), filter("(a + b) * 2 > c"));
@@ -692,7 +920,30 @@ mod tests {
     #[test]
     fn rejects_bad_statements() {
         for sql in [
-            "DROP TABLE t",
+            "DROP t",
+            "DROP TABLE",
+            "DROP TABLE IF NOT EXISTS t",
+            "ALTER TABLE t",
+            "ALTER TABLE t ADD a",
+            "ALTER TABLE t RENAME a b",
+            "CREATE TABLE IF EXISTS t (a INT)",
+            "CREATE TABLE t (a INT PRIMARY)",
+            "CREATE TABLE t (a INT, PRIMARY KEY (a))",
+            "CREATE TABLE t (a INT, UNIQUE (a))",
+            "CREATE TABLE t (a SERIAL DEFAULT 5)",
+            "CREATE TABLE t (a INT DEFAULT 5 DEFAULT 6)",
+            "CREATE UNIQUE TABLE t (a INT)",
+            "INSERT INTO t VALUES (DEFAULT + 1)",
+            "INSERT INTO t VALUES (1) RETURNING",
+            "SELECT DISTINCT FROM a",
+            "SELECT COUNT(DISTINCT *) FROM a",
+            "SELECT * FROM t WHERE a NOT 5",
+            "SELECT * FROM t WHERE a IN ()",
+            "SELECT * FROM t WHERE a BETWEEN 1",
+            "SELECT * FROM t WHERE a LIKE",
+            "SELECT CASE END FROM t",
+            "SELECT CASE WHEN a THEN 1 FROM t",
+            "SELECT CASE a ELSE 1 END FROM t",
             "UPDATE t",
             "UPDATE t SET a",
             "UPDATE t SET a = 1 b = 2",
@@ -730,6 +981,10 @@ mod tests {
         assert!(parse(&sql).is_err());
         let sql = format!("SELECT * FROM t WHERE {} a", "NOT ".repeat(100_000));
         assert!(parse(&sql).is_err());
+        for part in ["CASE WHEN ", "CASE ", "a IN (", "COUNT("] {
+            let sql = format!("SELECT * FROM t WHERE {} a", part.repeat(100_000));
+            assert!(parse(&sql).is_err());
+        }
         // A long flat expression is not nested, so it is fine.
         let sql = format!("SELECT * FROM t WHERE a {} = 1", "+ a".repeat(100_000));
         assert!(parse(&sql).is_ok());

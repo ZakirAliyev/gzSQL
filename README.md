@@ -30,15 +30,21 @@ psql -h 127.0.0.1 -p 5433
 
 ## What works
 
-- `CREATE TABLE t (col TYPE [NOT NULL], ...)` with INT, FLOAT, TEXT, BOOL
-- `CREATE INDEX name ON t (col)`
-- `INSERT INTO t [(cols)] VALUES (...), (...)`
+- `CREATE TABLE [IF NOT EXISTS] t (col TYPE [rules], ...)` with INT, FLOAT, TEXT,
+  BOOL and SERIAL. The rules are `NOT NULL`, `PRIMARY KEY`, `UNIQUE` and
+  `DEFAULT value`.
+- `ALTER TABLE t ADD col TYPE [rules]`, `DROP col`, `RENAME col TO new`,
+  `RENAME TO new`
+- `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON t (col)`
+- `DROP TABLE [IF EXISTS] t`, `DROP INDEX [IF EXISTS] name`
+- `INSERT INTO t [(cols)] VALUES (...), (...) [RETURNING * | expr, ...]`. The
+  word `DEFAULT` may stand for a value.
 - `UPDATE t SET col = value, ... [WHERE ...]` and `DELETE FROM t [WHERE ...]`
 - `BEGIN`, `COMMIT`, `ROLLBACK`
 - Queries:
 
   ```sql
-  SELECT * | expr [AS name], ...
+  SELECT [DISTINCT] * | expr [AS name], ...
   FROM t [[AS] alias]
   [[INNER] JOIN | LEFT [OUTER] JOIN t2 [[AS] alias] ON ...] ...
   [WHERE ...]
@@ -47,12 +53,21 @@ psql -h 127.0.0.1 -p 5433
   [LIMIT n [OFFSET m]]
   ```
 
-- `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`. They leave out NULLs, and
-  `ORDER BY` may use a name given with `AS`.
+- `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, also as `COUNT(DISTINCT expr)`.
+  They leave out NULLs, and `ORDER BY` may use a name given with `AS`.
 - Parameters (`$1`, `$2`, ...) when a client library sends them
 - `EXPLAIN SELECT ...` shows how a query would run
-- Conditions: `= <> < <= > >=`, `AND`, `OR`, `NOT`, `IS [NOT] NULL`, `+ - * /`.
-  INT / INT drops the fraction; overflow and division by zero are errors.
+- Conditions: `= <> < <= > >=`, `AND`, `OR`, `NOT`, `IS [NOT] NULL`,
+  `[NOT] IN (...)`, `[NOT] BETWEEN x AND y`, `[NOT] LIKE`. In a pattern, `%` is
+  any text, `_` is one character, and `\` makes the next character an ordinary
+  one. Capital letters matter.
+- `CASE [expr] WHEN ... THEN ... [ELSE ...] END`
+- `+ - * /`. INT / INT drops the fraction; overflow and division by zero are
+  errors.
+
+`SERIAL` is an INT that gets the next number when no value is given. It goes on
+after the largest number so far, including those given by hand. UNIQUE allows
+many NULLs, and is checked at the end of an `UPDATE`, so `SET id = id + 1` works.
 
 Without `ORDER BY`, the order of joined rows is not promised.
 
@@ -69,6 +84,7 @@ A query goes from `engine` through `plan` (chooses how to run it) and `exec`
 - The file is made of 4 KB pages. At most 16 MB of them are kept in memory, so
   a table may be larger than RAM. (A query's result still has to fit.)
 - Tables and indexes are B+Trees. An index is a tree of (value, row number).
+  `PRIMARY KEY` and `UNIQUE` make an index too, which refuses equal values.
 - **Planner:** it estimates row counts from the shape of the B+Trees, so no
   statistics are stored. From those it chooses the order of the tables, index or
   full scan, and for each join an index lookup or a hash table.
@@ -105,18 +121,25 @@ A query goes from `engine` through `plan` (chooses how to run it) and `exec`
 
 ## Limits
 
-- An index covers one column, and `ORDER BY` does not use indexes: it reads all
+- An index or a key covers one column, and `ORDER BY` does not use indexes: it reads all
   matching rows and sorts them.
 - Without an equality in `ON`, a join tries every pair of rows. That is slow for
   large tables.
 - A hash join keeps one of the two tables in memory.
 - Tables are not reordered in a query that has a `LEFT JOIN`.
 - Aggregates read all matching rows, even `COUNT(*)` and `MAX` of an indexed
-  column. There is no `COUNT(DISTINCT ...)`.
-- All groups of a query are kept in memory.
+  column.
+- All groups of a query are kept in memory, and so are all rows that `DISTINCT`
+  has to compare.
+- `ALTER TABLE ... ADD` and `DROP` write the whole table again. Rules of an
+  existing column cannot be changed, except with `CREATE UNIQUE INDEX` and
+  `DROP INDEX`.
 - The file never gets smaller. Space of deleted rows is used again by new ones.
 - One program at a time can open a file. Use the server to share a database.
-- Files made by version 0.1 cannot be opened.
+- Files made by version 0.1 cannot be opened. After version 0.7 has changed a
+  file, older versions cannot open it.
+- `case` and `distinct` became reserved in 0.7: write a column with such a name
+  in double quotes.
 
 ## License
 

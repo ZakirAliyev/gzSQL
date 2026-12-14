@@ -4,10 +4,11 @@
 //! values of the GROUP BY expressions, then the results of the aggregates. What
 //! comes after (HAVING, ORDER BY, the result columns) works on these rows.
 
-use std::collections::HashMap;
+use std::borrow::Borrow;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{AggregateFunction, Column};
-use crate::codec::encode_row;
+use crate::codec::put_value;
 use crate::error::{Error, Result};
 use crate::expr::{Aggregate, Bound};
 use crate::value::Value;
@@ -69,17 +70,18 @@ impl<'a> Groups<'a> {
 
     pub fn add(&mut self, row: &[Value]) -> Result<()> {
         let grouping = self.grouping;
-        let keys = grouping.keys.iter().map(|key| match key.eval(row)? {
-            // 0.0 and -0.0 are equal, so they must give the same group.
-            Value::Float(n) => Ok(Value::Float(n + 0.0)),
-            value => Ok(value),
-        });
+        let keys = grouping.keys.iter().map(|key| key.eval(row));
         let position = self.find(keys.collect::<Result<_>>()?);
         let states = &mut self.groups[position].1;
         for (state, aggregate) in states.iter_mut().zip(&grouping.aggregates) {
             match &aggregate.argument {
                 None => state.count += 1,
-                Some(argument) => state.add(aggregate.function, argument.eval(row)?),
+                Some(argument) => {
+                    let value = argument.eval(row)?;
+                    if !aggregate.distinct || state.seen.insert(distinct_key(&[&value])) {
+                        state.add(aggregate.function, value);
+                    }
+                }
             }
         }
         Ok(())
@@ -88,7 +90,7 @@ impl<'a> Groups<'a> {
     /// The position of the group with these keys; adds it if it is new.
     fn find(&mut self, keys: Vec<Value>) -> usize {
         let next = self.groups.len();
-        let position = *self.positions.entry(encode_row(&keys)).or_insert(next);
+        let position = *self.positions.entry(distinct_key(&keys)).or_insert(next);
         if position == next {
             let states = vec![State::default(); self.grouping.aggregates.len()];
             self.groups.push((keys, states));
@@ -108,6 +110,19 @@ impl<'a> Groups<'a> {
     }
 }
 
+/// Equal rows, and only those, have equal keys. NULL counts as equal to NULL.
+pub fn distinct_key(row: &[impl Borrow<Value>]) -> Vec<u8> {
+    let mut key = Vec::new();
+    for value in row {
+        match value.borrow() {
+            // 0.0 and -0.0 are equal.
+            Value::Float(n) => put_value(&mut key, &Value::Float(n + 0.0)),
+            value => put_value(&mut key, value),
+        }
+    }
+    key
+}
+
 /// The running total of one aggregate in one group. NULLs are left out.
 #[derive(Clone, Default)]
 struct State {
@@ -118,6 +133,8 @@ struct State {
     float_sum: Option<f64>,
     /// For MIN and MAX.
     best: Option<Value>,
+    /// For DISTINCT: what was added already.
+    seen: HashSet<Vec<u8>>,
 }
 
 impl State {

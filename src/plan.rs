@@ -6,10 +6,10 @@
 
 use crate::ast::CompareOp;
 use crate::btree;
-use crate::codec::{MAX_KEY, MIN_KEY, NULL_KEY, entry_value, index_key};
+use crate::codec::{MAX_KEY, MIN_KEY, NULL_KEY, entry_value, index_key, prefix_keys};
 use crate::engine::{Index, Table};
 use crate::error::Result;
-use crate::expr::Bound;
+use crate::expr::{Bound, like_prefix};
 use crate::pager::Pager;
 use crate::value::{DataType, Value};
 
@@ -76,8 +76,9 @@ pub struct KeyRange {
 #[derive(Clone)]
 pub enum Access {
     Scan,
-    /// Position of the index in the table's list, and the part to read.
-    Index(usize, KeyRange),
+    /// Position of the index in the table's list, and the parts to read: in
+    /// order, without overlap.
+    Index(usize, Vec<KeyRange>),
 }
 
 pub enum Method {
@@ -202,21 +203,24 @@ fn table_info(
         if known_columns.contains(&column) {
             continue; // a second index on the same column
         }
-        if let Some(range) = key_range(conditions, column, data_type) {
+        if let Some(ranges) = key_ranges(conditions, column, data_type) {
             known_columns.push(column);
-            let found = estimate_range(pager, index, &range, total)?;
+            let mut found = 0.0;
+            for range in &ranges {
+                found += estimate_range(pager, index, range, total)?;
+            }
             info.rows *= found / total.max(1.0);
-            let cost = LOOKUP_COST * (1.0 + found);
+            let cost = LOOKUP_COST * (ranges.len() as f64 + found);
             if cost < info.access_cost {
                 info.access_cost = cost;
-                info.access = Access::Index(i, range);
+                info.access = Access::Index(i, ranges);
             }
         }
     }
     for condition in conditions {
         let known = known_columns.iter().any(|column| {
             let data_type = table.columns[column - source.offset].data_type;
-            part_range(condition, *column, data_type).is_some()
+            part_ranges(condition, *column, data_type).is_some()
         });
         if !known {
             info.rows *= guess(condition);
@@ -227,15 +231,12 @@ fn table_info(
 
 fn guess(condition: &Bound) -> f64 {
     match condition {
-        Bound::Compare(_, CompareOp::Eq, _) => GUESS_EQUAL,
+        Bound::Compare(_, CompareOp::Eq, _) | Bound::In { negated: false, .. } => GUESS_EQUAL,
         _ => GUESS_OTHER,
     }
 }
 
 fn estimate_range(pager: &mut Pager, index: &Index, range: &KeyRange, total: f64) -> Result<f64> {
-    if range.lower > range.upper {
-        return Ok(0.0);
-    }
     let from = btree::estimate_position(pager, index.root, &range.lower)?;
     // Past every row number that can follow the last value.
     let end = [&range.upper[..], &[255; 9]].concat();
@@ -462,42 +463,109 @@ pub fn describe(steps: &[Step], sources: &[Source]) -> Vec<String> {
 
 // ---- index ranges ----
 
-/// The part of an index that the conditions allow, or `None` if they say
+/// The parts of an index that the conditions allow, or `None` if they say
 /// nothing useful about the column.
-fn key_range(conditions: &[Bound], column: usize, data_type: DataType) -> Option<KeyRange> {
-    let mut lower = NULL_KEY.to_vec();
-    let mut upper = MAX_KEY.to_vec();
-    let mut useful = false;
-    for condition in conditions {
-        if let Some((from, to)) = part_range(condition, column, data_type) {
-            lower = lower.max(from);
-            upper = upper.min(to);
-            useful = true;
-        }
-    }
-    useful.then_some(KeyRange { lower, upper })
+fn key_ranges(conditions: &[Bound], column: usize, data_type: DataType) -> Option<Vec<KeyRange>> {
+    let parts = conditions.iter();
+    parts
+        .filter_map(|condition| part_ranges(condition, column, data_type))
+        .reduce(|a, b| in_both(&a, &b))
 }
 
-fn part_range(part: &Bound, column: usize, data_type: DataType) -> Option<(Vec<u8>, Vec<u8>)> {
+/// What two sorted lists of ranges have in common.
+fn in_both(a: &[KeyRange], b: &[KeyRange]) -> Vec<KeyRange> {
+    let mut common = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
+        let lower = x.lower.clone().max(y.lower.clone());
+        let upper = x.upper.clone().min(y.upper.clone());
+        common.extend(range(lower, upper));
+        if x.upper <= y.upper {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    common
+}
+
+/// Empty if nothing lies between the two.
+fn range(lower: Vec<u8>, upper: Vec<u8>) -> Vec<KeyRange> {
+    if lower <= upper {
+        vec![KeyRange { lower, upper }]
+    } else {
+        Vec::new()
+    }
+}
+
+fn part_ranges(part: &Bound, column: usize, data_type: DataType) -> Option<Vec<KeyRange>> {
+    let is_column = |bound: &Bound| matches!(bound, Bound::Column(c) if *c == column);
     let (op, value) = match part {
         Bound::IsNull {
             expr,
             negated: false,
-        } if matches!(**expr, Bound::Column(c) if c == column) => {
-            return Some((NULL_KEY.to_vec(), NULL_KEY.to_vec()));
+        } if is_column(expr) => return Some(range(NULL_KEY.to_vec(), NULL_KEY.to_vec())),
+        Bound::In {
+            expr,
+            list,
+            negated: false,
+        } if is_column(expr) => {
+            let mut keys = Vec::new();
+            for item in list {
+                match item {
+                    Bound::Literal(Value::Null) => {} // equals nothing
+                    Bound::Literal(value) => keys.push(column_key(value, data_type)?),
+                    _ => return None,
+                }
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            let ranges = keys.into_iter().flat_map(|key| range(key.clone(), key));
+            return Some(ranges.collect());
+        }
+        Bound::Between {
+            expr,
+            low,
+            high,
+            negated: false,
+        } if is_column(expr) => {
+            let key = |bound: &Bound| match bound {
+                Bound::Literal(value) => column_key(value, data_type),
+                _ => None,
+            };
+            let (low, high) = (key(low), key(high));
+            if low.is_none() && high.is_none() {
+                return None;
+            }
+            return Some(range(
+                low.unwrap_or(MIN_KEY.to_vec()),
+                high.unwrap_or(MAX_KEY.to_vec()),
+            ));
+        }
+        Bound::Like {
+            expr,
+            pattern,
+            negated: false,
+        } if is_column(expr) => {
+            let Bound::Literal(Value::Text(pattern)) = &**pattern else {
+                return None;
+            };
+            let prefix = like_prefix(pattern);
+            let (lower, upper) = prefix_keys(&prefix);
+            return (!prefix.is_empty()).then(|| range(lower, upper));
         }
         Bound::Compare(left, op, right) => match (&**left, &**right) {
-            (Bound::Column(c), Bound::Literal(v)) if *c == column => (*op, v),
-            (Bound::Literal(v), Bound::Column(c)) if *c == column => (flip(*op), v),
+            (left, Bound::Literal(v)) if is_column(left) => (*op, v),
+            (Bound::Literal(v), right) if is_column(right) => (flip(*op), v),
             _ => return None,
         },
         _ => return None,
     };
     let key = column_key(value, data_type)?;
     match op {
-        CompareOp::Eq => Some((key.clone(), key)),
-        CompareOp::Lt | CompareOp::LtEq => Some((MIN_KEY.to_vec(), key)),
-        CompareOp::Gt | CompareOp::GtEq => Some((key, MAX_KEY.to_vec())),
+        CompareOp::Eq => Some(range(key.clone(), key)),
+        CompareOp::Lt | CompareOp::LtEq => Some(range(MIN_KEY.to_vec(), key)),
+        CompareOp::Gt | CompareOp::GtEq => Some(range(key, MAX_KEY.to_vec())),
         CompareOp::NotEq => None,
     }
 }

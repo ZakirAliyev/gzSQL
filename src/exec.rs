@@ -77,19 +77,21 @@ impl Rows {
     fn open(pager: &mut Pager, table: &Table, access: &Access) -> Result<Rows> {
         match access {
             Access::Scan => Ok(Rows::Scan(Cursor::seek(pager, table.root, &[])?)),
-            Access::Index(i, range) => Rows::in_range(pager, &table.indexes[*i], range),
+            Access::Index(i, ranges) => Rows::in_ranges(pager, &table.indexes[*i], ranges),
         }
     }
 
-    fn in_range(pager: &mut Pager, index: &Index, range: &KeyRange) -> Result<Rows> {
+    fn in_ranges(pager: &mut Pager, index: &Index, ranges: &[KeyRange]) -> Result<Rows> {
         let mut ids = Vec::new();
-        let mut cursor = Cursor::seek(pager, index.root, &range.lower)?;
-        while let Some((key, _)) = cursor.next(pager)? {
-            let value = entry_value(&key);
-            if value > &range.upper[..] {
-                break;
+        for range in ranges {
+            let mut cursor = Cursor::seek(pager, index.root, &range.lower)?;
+            while let Some((key, _)) = cursor.next(pager)? {
+                let value = entry_value(&key);
+                if value > &range.upper[..] {
+                    break;
+                }
+                ids.push(decode_id(&key[value.len()..])?);
             }
-            ids.push(decode_id(&key[value.len()..])?);
         }
         // Same order as a full scan, and neighbours share a page.
         ids.sort_unstable();
@@ -204,7 +206,7 @@ impl Runner<'_> {
                     lower: key.clone(),
                     upper: key,
                 };
-                Rows::in_range(self.pager, index, &range).map(Candidates::Read)
+                Rows::in_ranges(self.pager, index, &[range]).map(Candidates::Read)
             }
             Method::Hash { keys, .. } => {
                 let mut key = Some(Vec::new());

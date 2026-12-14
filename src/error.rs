@@ -8,6 +8,10 @@ pub enum Error {
     Syntax(String),
     /// The SQL is valid but cannot be run, e.g. the table does not exist.
     Query(String),
+    /// A row would break UNIQUE or PRIMARY KEY.
+    NotUnique(String),
+    /// A row would have NULL in a NOT NULL column.
+    IsNull(String),
     /// The database file is damaged or is not a gzSQL file.
     Corrupt(String),
     Io(io::Error),
@@ -21,7 +25,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Syntax(m) => write!(f, "syntax error: {m}"),
-            Error::Query(m) => write!(f, "error: {m}"),
+            Error::Query(m) | Error::NotUnique(m) | Error::IsNull(m) => write!(f, "error: {m}"),
             Error::Corrupt(m) => write!(f, "corrupt database: {m}"),
             Error::Io(e) => write!(f, "I/O error: {e}"),
             Error::Busy => f.write_str("another connection has a transaction open; try again"),

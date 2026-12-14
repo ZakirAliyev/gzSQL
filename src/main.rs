@@ -4,7 +4,8 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::ExitCode;
 
-use gzsql::engine::{Database, Output};
+use gzsql::ast::{Column, IndexKind};
+use gzsql::engine::{Database, Index, Output};
 use gzsql::error::Result;
 use gzsql::lexer::split_statements;
 use gzsql::server;
@@ -13,16 +14,23 @@ use gzsql::value::Value;
 const HELP: &str = "\
 End every SQL statement with ';'. It may span several lines.
 
-  CREATE TABLE users (id INT NOT NULL, name TEXT, score FLOAT, active BOOL);
-  INSERT INTO users VALUES (1, 'Aysel', 9.5, true);
+  CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT NOT NULL,
+    email TEXT UNIQUE, score FLOAT DEFAULT 0, active BOOL);
+  INSERT INTO users (name, active) VALUES ('Aysel', true) RETURNING id;
   SELECT name FROM users WHERE score > 5 AND active = true;
+  SELECT DISTINCT name FROM users WHERE name LIKE 'A%' OR id IN (1, 2);
+  SELECT name, CASE WHEN score >= 5 THEN 'pass' ELSE 'fail' END FROM users;
   SELECT u.name, o.total FROM users u JOIN orders o ON o.user_id = u.id
     ORDER BY o.total DESC LIMIT 10;
   SELECT user_id, COUNT(*), SUM(total) AS sum FROM orders
     GROUP BY user_id HAVING COUNT(*) > 1 ORDER BY sum DESC;
   UPDATE users SET score = score + 1 WHERE id = 1;
   DELETE FROM users WHERE active = false;
-  CREATE INDEX users_id ON users (id);
+  CREATE INDEX users_name ON users (name);
+  ALTER TABLE users ADD city TEXT;   also DROP city, RENAME city TO town,
+                                     RENAME TO people
+  DROP INDEX users_name;
+  DROP TABLE IF EXISTS users;
 
   EXPLAIN SELECT ...;   show how a query would run
 
@@ -150,6 +158,10 @@ fn run_statement(out: &mut impl Write, db: &mut Database, sql: &str) -> Result<b
         Ok(Output::Nothing) => {}
         Ok(Output::TableCreated) => writeln!(out, "Table created.")?,
         Ok(Output::IndexCreated) => writeln!(out, "Index created.")?,
+        Ok(Output::TableDropped) => writeln!(out, "Table dropped.")?,
+        Ok(Output::IndexDropped) => writeln!(out, "Index dropped.")?,
+        Ok(Output::TableAltered) => writeln!(out, "Table changed.")?,
+        Ok(Output::Skipped(_)) => writeln!(out, "Nothing to do.")?,
         Ok(Output::Inserted(n)) => writeln!(out, "{} inserted.", count_rows(n))?,
         Ok(Output::Updated(n)) => writeln!(out, "{} updated.", count_rows(n))?,
         Ok(Output::Deleted(n)) => writeln!(out, "{} deleted.", count_rows(n))?,
@@ -173,18 +185,43 @@ fn print_tables(out: &mut impl Write, db: &Database) -> io::Result<()> {
         let columns: Vec<String> = table
             .columns
             .iter()
-            .map(|c| {
-                let not_null = if c.not_null { " NOT NULL" } else { "" };
-                format!("{} {}{not_null}", c.name, c.data_type)
+            .enumerate()
+            .map(|(i, column)| {
+                let is_primary = |x: &Index| x.column == i && x.kind == IndexKind::Primary;
+                describe_column(column, table.indexes.iter().any(is_primary))
             })
             .collect();
         writeln!(out, "{name} ({})", columns.join(", "))?;
         for index in &table.indexes {
             let column = &table.columns[index.column].name;
-            writeln!(out, "  index {} ({column})", index.name)?;
+            let unique = match index.kind {
+                IndexKind::Plain => "",
+                IndexKind::Unique | IndexKind::Primary => "unique ",
+            };
+            writeln!(out, "  {unique}index {} ({column})", index.name)?;
         }
     }
     Ok(())
+}
+
+fn describe_column(column: &Column, is_primary: bool) -> String {
+    let mut text = column.name.clone();
+    if column.serial {
+        text.push_str(" SERIAL");
+    } else {
+        text.push_str(&format!(" {}", column.data_type));
+    }
+    if is_primary {
+        text.push_str(" PRIMARY KEY");
+    } else if column.not_null && !column.serial {
+        text.push_str(" NOT NULL");
+    }
+    match &column.default {
+        Value::Null => {}
+        Value::Text(s) => text.push_str(&format!(" DEFAULT '{}'", s.replace('\'', "''"))),
+        other => text.push_str(&format!(" DEFAULT {other}")),
+    }
+    text
 }
 
 fn print_rows(out: &mut impl Write, columns: &[String], rows: &[Vec<Value>]) -> io::Result<()> {

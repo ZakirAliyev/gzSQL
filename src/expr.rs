@@ -25,6 +25,30 @@ pub enum Bound {
         expr: Box<Bound>,
         negated: bool,
     },
+    Like {
+        expr: Box<Bound>,
+        pattern: Box<Bound>,
+        negated: bool,
+    },
+    In {
+        expr: Box<Bound>,
+        list: Vec<Bound>,
+        negated: bool,
+    },
+    Between {
+        expr: Box<Bound>,
+        low: Box<Bound>,
+        high: Box<Bound>,
+        negated: bool,
+    },
+    Case {
+        operand: Option<Box<Bound>>,
+        branches: Vec<(Bound, Bound)>,
+        /// NULL if there was no ELSE.
+        otherwise: Box<Bound>,
+        /// Some results are INT and some FLOAT, so make all of them FLOAT.
+        to_float: bool,
+    },
     Not(Box<Bound>),
     And(Vec<Bound>),
     Or(Vec<Bound>),
@@ -80,6 +104,7 @@ pub fn bind_bool(expr: &Expr, scope: &[ScopeTable]) -> Result<Bound> {
 #[derive(PartialEq)]
 pub struct Aggregate {
     pub function: AggregateFunction,
+    pub distinct: bool,
     /// `None` for COUNT(*).
     pub argument: Option<Bound>,
 }
@@ -104,9 +129,11 @@ impl Binder<'_> {
             Expr::Parameter(n) => {
                 return Err(Error::Query(format!("no value for ${n}")));
             }
-            Expr::Aggregate(function, argument) => {
-                self.bind_aggregate(*function, argument.as_deref())?
-            }
+            Expr::Aggregate {
+                function,
+                distinct,
+                argument,
+            } => self.bind_aggregate(*function, *distinct, argument.as_deref())?,
             Expr::Math(first, rest) => {
                 let (first, mut data_type) = self.bind_number(first)?;
                 let mut bound = Vec::new();
@@ -120,11 +147,7 @@ impl Binder<'_> {
             Expr::Compare(left, op, right) => {
                 let (left, left_type) = self.bind(left)?;
                 let (right, right_type) = self.bind(right)?;
-                if let (Some(a), Some(b)) = (left_type, right_type)
-                    && !comparable(a, b)
-                {
-                    return Err(Error::Query(format!("cannot compare {a} with {b}")));
-                }
+                check_comparable(left_type, right_type)?;
                 (
                     Bound::Compare(Box::new(left), *op, Box::new(right)),
                     bool_type,
@@ -135,6 +158,65 @@ impl Binder<'_> {
                 let negated = *negated;
                 (Bound::IsNull { expr, negated }, bool_type)
             }
+            Expr::Like {
+                expr,
+                pattern,
+                negated,
+            } => (
+                Bound::Like {
+                    expr: Box::new(self.bind_text(expr)?),
+                    pattern: Box::new(self.bind_text(pattern)?),
+                    negated: *negated,
+                },
+                bool_type,
+            ),
+            Expr::In {
+                expr,
+                list,
+                negated,
+            } => {
+                let (expr, data_type) = self.bind(expr)?;
+                let mut bound = Vec::new();
+                for item in list {
+                    let (item, item_type) = self.bind(item)?;
+                    check_comparable(data_type, item_type)?;
+                    bound.push(item);
+                }
+                let expr = Box::new(expr);
+                let (list, negated) = (bound, *negated);
+                (
+                    Bound::In {
+                        expr,
+                        list,
+                        negated,
+                    },
+                    bool_type,
+                )
+            }
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => {
+                let (expr, data_type) = self.bind(expr)?;
+                let (low, low_type) = self.bind(low)?;
+                let (high, high_type) = self.bind(high)?;
+                check_comparable(data_type, low_type)?;
+                check_comparable(data_type, high_type)?;
+                let bound = Bound::Between {
+                    expr: Box::new(expr),
+                    low: Box::new(low),
+                    high: Box::new(high),
+                    negated: *negated,
+                };
+                (bound, bool_type)
+            }
+            Expr::Case {
+                operand,
+                branches,
+                otherwise,
+            } => self.bind_case(operand.as_deref(), branches, otherwise.as_deref())?,
             Expr::Not(e) => (Bound::Not(Box::new(self.bind_bool(e)?)), bool_type),
             Expr::And(parts) => (Bound::And(self.bind_all(parts)?), bool_type),
             Expr::Or(parts) => (Bound::Or(self.bind_all(parts)?), bool_type),
@@ -148,6 +230,63 @@ impl Binder<'_> {
             }
             number => Ok(number),
         }
+    }
+
+    fn bind_text(&mut self, expr: &Expr) -> Result<Bound> {
+        match self.bind(expr)? {
+            (bound, None | Some(DataType::Text)) => Ok(bound),
+            (_, Some(other)) => Err(Error::Query(format!("LIKE needs TEXT, got {other}"))),
+        }
+    }
+
+    fn bind_case(
+        &mut self,
+        operand: Option<&Expr>,
+        branches: &[(Expr, Expr)],
+        otherwise: Option<&Expr>,
+    ) -> Result<(Bound, Option<DataType>)> {
+        let operand = operand.map(|o| self.bind(o)).transpose()?;
+        let mut types = Vec::new();
+        let mut bound = Vec::new();
+        for (when, then) in branches {
+            let when = match &operand {
+                None => self.bind_bool(when)?,
+                Some((_, data_type)) => {
+                    let (when, when_type) = self.bind(when)?;
+                    check_comparable(*data_type, when_type)?;
+                    when
+                }
+            };
+            let (then, then_type) = self.bind(then)?;
+            types.push(then_type);
+            bound.push((when, then));
+        }
+        let otherwise = match otherwise {
+            None => Bound::Literal(Value::Null),
+            Some(expr) => {
+                let (expr, data_type) = self.bind(expr)?;
+                types.push(data_type);
+                expr
+            }
+        };
+        let data_type = types.iter().copied().fold(None, number_type);
+        for other in types.iter().flatten() {
+            if let Some(data_type) = data_type
+                && !comparable(data_type, *other)
+            {
+                return Err(Error::Query(format!(
+                    "CASE cannot give both {data_type} and {other}"
+                )));
+            }
+        }
+        let is_int = |t: &Option<DataType>| *t == Some(DataType::Int);
+        let case = Bound::Case {
+            operand: operand.map(|(operand, _)| Box::new(operand)),
+            branches: bound,
+            otherwise: Box::new(otherwise),
+            to_float: data_type == Some(DataType::Float) && types.iter().any(is_int),
+        };
+        Ok((case, data_type))
     }
 
     /// Binds a condition.
@@ -167,6 +306,7 @@ impl Binder<'_> {
     fn bind_aggregate(
         &mut self,
         function: AggregateFunction,
+        distinct: bool,
         argument: Option<&Expr>,
     ) -> Result<(Bound, Option<DataType>)> {
         // While it is taken out, an aggregate inside this one is an error.
@@ -191,7 +331,11 @@ impl Binder<'_> {
             AggregateFunction::Avg => Some(DataType::Float),
             _ => argument_type,
         };
-        let aggregate = Aggregate { function, argument };
+        let aggregate = Aggregate {
+            function,
+            distinct,
+            argument,
+        };
         // The same one in SELECT and ORDER BY is worked out once.
         let known = aggregates.iter().position(|a| *a == aggregate);
         let i = known.unwrap_or(aggregates.len());
@@ -204,10 +348,20 @@ impl Binder<'_> {
     }
 }
 
+/// FLOAT if one of them is, otherwise the first that is known.
 pub fn number_type(a: Option<DataType>, b: Option<DataType>) -> Option<DataType> {
     match (a, b) {
         (Some(DataType::Float), _) | (_, Some(DataType::Float)) => Some(DataType::Float),
         (a, b) => a.or(b),
+    }
+}
+
+fn check_comparable(a: Option<DataType>, b: Option<DataType>) -> Result<()> {
+    match (a, b) {
+        (Some(a), Some(b)) if !comparable(a, b) => {
+            Err(Error::Query(format!("cannot compare {a} with {b}")))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -226,6 +380,35 @@ impl Bound {
     }
 
     /// The expressions directly inside this one.
+    pub fn parts(&self) -> Vec<&Bound> {
+        match self {
+            Bound::Column(_) | Bound::Literal(_) => Vec::new(),
+            Bound::Math(first, rest) => {
+                let rest = rest.iter().map(|(_, part)| part);
+                std::iter::once(&**first).chain(rest).collect()
+            }
+            Bound::Compare(left, _, right) => vec![left, right],
+            Bound::IsNull { expr, .. } | Bound::Not(expr) => vec![expr],
+            Bound::Like { expr, pattern, .. } => vec![expr, pattern],
+            Bound::In { expr, list, .. } => std::iter::once(&**expr).chain(list).collect(),
+            Bound::Between {
+                expr, low, high, ..
+            } => vec![expr, low, high],
+            Bound::Case {
+                operand,
+                branches,
+                otherwise,
+                ..
+            } => {
+                let branches = branches.iter().flat_map(|(when, then)| [when, then]);
+                let operand = operand.iter().map(|o| &**o);
+                operand.chain(branches).chain([&**otherwise]).collect()
+            }
+            Bound::And(parts) | Bound::Or(parts) => parts.iter().collect(),
+        }
+    }
+
+    /// The same, to change them.
     pub fn parts_mut(&mut self) -> Vec<&mut Bound> {
         match self {
             Bound::Column(_) | Bound::Literal(_) => Vec::new(),
@@ -235,6 +418,21 @@ impl Bound {
             }
             Bound::Compare(left, _, right) => vec![left, right],
             Bound::IsNull { expr, .. } | Bound::Not(expr) => vec![expr],
+            Bound::Like { expr, pattern, .. } => vec![expr, pattern],
+            Bound::In { expr, list, .. } => std::iter::once(&mut **expr).chain(list).collect(),
+            Bound::Between {
+                expr, low, high, ..
+            } => vec![expr, low, high],
+            Bound::Case {
+                operand,
+                branches,
+                otherwise,
+                ..
+            } => {
+                let branches = branches.iter_mut().flat_map(|(when, then)| [when, then]);
+                let operand = operand.iter_mut().map(|o| &mut **o);
+                operand.chain(branches).chain([&mut **otherwise]).collect()
+            }
             Bound::And(parts) | Bound::Or(parts) => parts.iter_mut().collect(),
         }
     }
@@ -248,27 +446,25 @@ impl Bound {
                 let parts = rest.iter().map(|(_, part)| part.data_type(columns));
                 parts.fold(first.data_type(columns), number_type)
             }
+            Bound::Case {
+                branches,
+                otherwise,
+                ..
+            } => {
+                let results = branches.iter().map(|(_, then)| then.data_type(columns));
+                results.fold(otherwise.data_type(columns), number_type)
+            }
             _ => Some(DataType::Bool),
         }
     }
 
     /// Calls `visit` with the position of every column used.
     pub fn visit_columns(&self, visit: &mut impl FnMut(usize)) {
-        match self {
-            Bound::Column(i) => visit(*i),
-            Bound::Literal(_) => {}
-            Bound::Math(first, rest) => {
-                first.visit_columns(visit);
-                rest.iter().for_each(|(_, part)| part.visit_columns(visit));
-            }
-            Bound::Compare(left, _, right) => {
-                left.visit_columns(visit);
-                right.visit_columns(visit);
-            }
-            Bound::IsNull { expr, .. } | Bound::Not(expr) => expr.visit_columns(visit),
-            Bound::And(parts) | Bound::Or(parts) => {
-                parts.iter().for_each(|part| part.visit_columns(visit));
-            }
+        if let Bound::Column(i) = self {
+            visit(*i);
+        }
+        for part in self.parts() {
+            part.visit_columns(visit);
         }
     }
 
@@ -302,6 +498,70 @@ impl Bound {
             Bound::IsNull { expr, negated } => {
                 Value::Bool((expr.eval(row)? == Value::Null) != *negated)
             }
+            Bound::Like {
+                expr,
+                pattern,
+                negated,
+            } => match (expr.eval(row)?, pattern.eval(row)?) {
+                (Value::Text(text), Value::Text(pattern)) => {
+                    Value::Bool(is_like(&text, &pattern)? != *negated)
+                }
+                _ => Value::Null,
+            },
+            Bound::In {
+                expr,
+                list,
+                negated,
+            } => {
+                let value = expr.eval(row)?;
+                let mut result = Value::Bool(*negated);
+                for item in list {
+                    match value.compare(&item.eval(row)?) {
+                        Some(Ordering::Equal) => return Ok(Value::Bool(!negated)),
+                        Some(_) => {}
+                        None => result = Value::Null, // it might have been equal
+                    }
+                }
+                result
+            }
+            Bound::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => {
+                let value = expr.eval(row)?;
+                let above = value.compare(&low.eval(row)?).map(Ordering::is_ge);
+                let below = value.compare(&high.eval(row)?).map(Ordering::is_le);
+                match (above, below) {
+                    (Some(false), _) | (_, Some(false)) => Value::Bool(*negated),
+                    (Some(true), Some(true)) => Value::Bool(!negated),
+                    _ => Value::Null,
+                }
+            }
+            Bound::Case {
+                operand,
+                branches,
+                otherwise,
+                to_float,
+            } => {
+                let operand = operand.as_ref().map(|o| o.eval(row)).transpose()?;
+                let mut result = &**otherwise;
+                for (when, then) in branches {
+                    let found = match &operand {
+                        None => when.matches(row)?,
+                        Some(value) => value.compare(&when.eval(row)?) == Some(Ordering::Equal),
+                    };
+                    if found {
+                        result = then;
+                        break;
+                    }
+                }
+                match result.eval(row)? {
+                    Value::Int(n) if *to_float => Value::Float(n as f64),
+                    value => value,
+                }
+            }
             Bound::Not(e) => match e.eval(row)? {
                 Value::Bool(b) => Value::Bool(!b),
                 _ => Value::Null,
@@ -310,6 +570,62 @@ impl Bound {
             Bound::Or(parts) => eval_until(parts, row, true)?,
         })
     }
+}
+
+/// `%` stands for any text, `_` for one character, and `\\` makes the next
+/// character an ordinary one.
+fn is_like(text: &str, pattern: &str) -> Result<bool> {
+    let (mut text, mut pattern) = (text.chars(), pattern.chars());
+    // Where to go on after a mismatch: behind the last `%`, which then takes
+    // one character more. Earlier ones never need to change.
+    let mut retry = None;
+    loop {
+        let (mut rest, mut left) = (pattern.clone(), text.clone());
+        let matched = match rest.next() {
+            Some('%') => {
+                retry = Some((rest.clone(), text.clone()));
+                pattern = rest;
+                continue;
+            }
+            None => match left.next() {
+                None => return Ok(true),
+                Some(_) => false,
+            },
+            Some('_') => left.next().is_some(),
+            Some('\\') => {
+                let Some(c) = rest.next() else {
+                    return Err(Error::Query("a LIKE pattern cannot end with \\".into()));
+                };
+                left.next() == Some(c)
+            }
+            Some(c) => left.next() == Some(c),
+        };
+        if matched {
+            (pattern, text) = (rest, left);
+            continue;
+        }
+        let Some((after, from)) = &mut retry else {
+            return Ok(false);
+        };
+        if from.next().is_none() {
+            return Ok(false);
+        }
+        (pattern, text) = (after.clone(), from.clone());
+    }
+}
+
+/// The fixed text that everything matching the pattern begins with.
+pub fn like_prefix(pattern: &str) -> String {
+    let mut prefix = String::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' | '_' => break,
+            '\\' => prefix.extend(chars.next()),
+            c => prefix.push(c),
+        }
+    }
+    prefix
 }
 
 /// AND stops at the first false, OR at the first true. Otherwise one unknown
@@ -364,5 +680,42 @@ fn as_float(value: &Value) -> Option<f64> {
         Value::Int(n) => Some(*n as f64),
         Value::Float(n) => Some(*n),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn like_matches_patterns() {
+        for (text, pattern, wanted) in [
+            ("", "", true),
+            ("", "%", true),
+            ("", "_", false),
+            ("Gəncə", "G_nc_", true),
+            ("Gəncə", "gəncə", false),
+            ("Gəncə", "%n%", true),
+            ("Gəncə", "Gən", false),
+            ("Gəncə", "ən%", false),
+            ("aXbXc", "a%X_", true),
+            ("aab", "%ab", true),
+            ("abab", "%ab", true),
+            ("ababc", "%ab", false),
+            ("a%b", r"a\%b", true),
+            ("axb", r"a\%b", false),
+            ("a_", r"_\_", true),
+            (r"a\", r"a\\", true),
+            ("mississippi", "%s%ss%p%", true),
+            ("mississippi", "%ss%ss%ss%", false),
+        ] {
+            assert_eq!(is_like(text, pattern).unwrap(), wanted, "{text} {pattern}");
+            assert!(!wanted || text.starts_with(&like_prefix(pattern)));
+        }
+        assert!(is_like("a", "a\\").is_err());
+        assert_eq!(like_prefix(r"a\%b_c"), "a%b");
+        // Many `%` must not try every combination.
+        let pattern = "%a".repeat(50) + "b";
+        assert!(!is_like(&"a".repeat(2000), &pattern).unwrap());
     }
 }

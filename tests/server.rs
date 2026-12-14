@@ -256,6 +256,65 @@ fn passes_parameters() {
 }
 
 #[test]
+fn returns_new_rows_and_reports_broken_rules() {
+    let mut c = Client::new(start());
+    c.query("CREATE TABLE t (id SERIAL PRIMARY KEY, s TEXT NOT NULL, f FLOAT)");
+    let insert = "INSERT INTO t (s, f) VALUES ($1, $2) RETURNING id, s";
+    let wanted = ["1", "2", "1|a", "INSERT 0 1", "I"];
+    assert_eq!(c.query_with(insert, &[Some("a"), Some("1")]), wanted);
+    assert_eq!(
+        c.query("INSERT INTO t (s) VALUES ('b'), ('c') RETURNING id"),
+        ["2", "3", "INSERT 0 2", "I"]
+    );
+    assert_eq!(c.query("INSERT INTO t VALUES (1, 'x', 0)"), ["23505", "I"]);
+    assert_eq!(
+        c.query_with(insert, &[None, None]),
+        ["1", "2", "23502", "I"]
+    );
+
+    // Parameters get their types from what they are compared with.
+    for (condition, values, count) in [
+        ("id IN ($1, $2)", &["1", "3"][..], "2"),
+        ("id BETWEEN $1 AND $2", &["2", "3"], "2"),
+        ("s LIKE $1", &["_"], "3"),
+        ("f = CASE WHEN id = $1 THEN $2 ELSE 5 END", &["1", "1"], "1"),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM t WHERE {condition}");
+        let values: Vec<_> = values.iter().map(|v| Some(*v)).collect();
+        assert_eq!(
+            c.query_with(&sql, &values),
+            ["1", "2", count, "SELECT 1", "I"],
+            "{sql}"
+        );
+    }
+
+    assert_eq!(
+        c.query("ALTER TABLE t ADD n INT DEFAULT 4"),
+        ["ALTER TABLE", "I"]
+    );
+    assert_eq!(
+        c.query("CREATE UNIQUE INDEX i ON t (s)"),
+        ["CREATE INDEX", "I"]
+    );
+    assert_eq!(
+        c.query("CREATE INDEX IF NOT EXISTS i ON t (s)"),
+        ["CREATE INDEX", "I"]
+    );
+    assert_eq!(c.query("DROP INDEX i"), ["DROP INDEX", "I"]);
+
+    // Another connection sees the old table until the change is saved.
+    let mut other = Client::new(c.port);
+    c.query("BEGIN");
+    assert_eq!(c.query("ALTER TABLE t DROP f"), ["ALTER TABLE", "T"]);
+    assert_eq!(c.query("DROP TABLE t"), ["DROP TABLE", "T"]);
+    let sql = "SELECT * FROM t WHERE id = 1";
+    assert_eq!(other.query(sql), ["1|a|1.0|4", "SELECT 1", "I"]);
+    c.query("COMMIT");
+    assert_eq!(other.query(sql), ["42000", "I"]);
+    assert_eq!(c.query("DROP TABLE IF EXISTS t"), ["DROP TABLE", "I"]);
+}
+
+#[test]
 fn sends_binary_values_and_rows_in_parts() {
     let mut c = Client::new(start());
     c.query("CREATE TABLE t (a INT, f FLOAT, b BOOL)");

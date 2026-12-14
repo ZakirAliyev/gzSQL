@@ -605,3 +605,176 @@ fn random_joins_match_a_simple_model() {
         "{lookups} {hashes} {not_empty}"
     );
 }
+
+#[test]
+fn matches_lists_ranges_and_patterns() {
+    let mut db = shop();
+    for (condition, wanted) in [
+        ("id IN (3, 1, 1)", "1 3"),
+        ("id IN (2 - 1, 9.0)", "1"),
+        ("id NOT IN (3, 1)", "2"),
+        ("id NOT IN (3, NULL)", ""), // unknown for all others
+        ("id IN (3, NULL)", "3"),
+        ("NULL IN (1)", ""),
+        ("id BETWEEN 2 AND 3", "2 3"),
+        ("id BETWEEN 3 AND 2", ""),
+        ("id NOT BETWEEN 2 AND 2.5", "1 3"),
+        ("id NOT BETWEEN 2 AND NULL", "1"),
+        ("name LIKE 'L%'", "3"),
+        ("name LIKE '%e%' AND id < 3", "1"),
+        ("name NOT LIKE '_____'", ""),
+        ("name LIKE NULL", ""),
+        (
+            "CASE WHEN id = 1 THEN true WHEN id = 2 THEN NULL ELSE id = 3 END",
+            "1 3",
+        ),
+    ] {
+        let sql = format!("SELECT id FROM users WHERE {condition} ORDER BY id");
+        assert_eq!(query(&mut db, &sql).join(" "), wanted, "{condition}");
+    }
+    for condition in [
+        "id IN (1, 'x')",
+        "name BETWEEN 1 AND 2",
+        "id LIKE 'x'",
+        "name LIKE '\\'",
+        "CASE WHEN id THEN true END",
+        "CASE id WHEN 'x' THEN true END",
+        "CASE WHEN true THEN 1 ELSE 'x' END = 1",
+    ] {
+        let sql = format!("SELECT id FROM users WHERE {condition}");
+        assert!(matches!(db.execute(&sql), Err(Error::Query(_))), "{sql}");
+    }
+}
+
+#[test]
+fn case_chooses_a_value() {
+    let mut db = shop();
+    let sql = "SELECT CASE name WHEN 'Aysel' THEN 1 WHEN 'Orxan' THEN 2.5 END FROM users";
+    assert_eq!(query(&mut db, sql), ["1.0", "2.5", "NULL"]);
+    // Only the chosen result is worked out.
+    let sql = "SELECT CASE WHEN id = 1 THEN 0 ELSE 6 / (id - 1) END AS n FROM users ORDER BY n";
+    assert_eq!(query(&mut db, sql), ["0", "3", "6"]);
+    let sql = "SELECT CASE WHEN total > 30 THEN 'big' ELSE 'small' END AS size, \
+               SUM(CASE WHEN user_id = 1 THEN 1 ELSE 0 END) FROM orders \
+               GROUP BY CASE WHEN total > 30 THEN 'big' ELSE 'small' END ORDER BY size";
+    assert_eq!(query(&mut db, sql), ["big 1", "small 1"]);
+}
+
+#[test]
+fn distinct_removes_equal_rows() {
+    let mut db = database(&[
+        "CREATE TABLE t (a INT, b FLOAT)",
+        "INSERT INTO t VALUES (2, 0.0), (1, 5), (2, -0.0), (NULL, 5), (1, 6), (NULL, 5)",
+    ]);
+    let mut rows = |sql: &str| query(&mut db, sql).join(", ");
+    assert_eq!(rows("SELECT DISTINCT a FROM t"), "2, 1, NULL");
+    assert_eq!(
+        rows("SELECT DISTINCT a FROM t ORDER BY a DESC LIMIT 2"),
+        "2, 1"
+    );
+    assert_eq!(rows("SELECT DISTINCT a FROM t LIMIT 1 OFFSET 1"), "1");
+    assert_eq!(
+        rows("SELECT DISTINCT * FROM t ORDER BY b, a"),
+        "2 0.0, NULL 5.0, 1 5.0, 1 6.0"
+    );
+    assert_eq!(
+        rows("SELECT DISTINCT a + 1 AS n FROM t ORDER BY n"),
+        "NULL, 2, 3"
+    );
+    assert_eq!(
+        rows("SELECT COUNT(DISTINCT a), COUNT(DISTINCT b), SUM(DISTINCT b), COUNT(b) FROM t"),
+        "2 3 11.0 6"
+    );
+    assert_eq!(rows("SELECT DISTINCT COUNT(*) FROM t GROUP BY a"), "2");
+    let sql = "SELECT DISTINCT a FROM t ORDER BY b";
+    assert!(matches!(db.execute(sql), Err(Error::Query(_))));
+}
+
+/// Every condition must find the same rows with and without indexes.
+#[test]
+fn indexes_do_not_change_lists_ranges_and_patterns() {
+    let mut seed = 31_u64;
+    let mut random = move |limit: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % limit as u64) as usize
+    };
+    let create = "CREATE TABLE t (a INT, f FLOAT, s TEXT)";
+    let mut plain = database(&[create]);
+    let mut indexed = database(&[
+        create,
+        "CREATE INDEX i_a ON t (a)",
+        "CREATE INDEX i_f ON t (f)",
+        "CREATE INDEX i_s ON t (s)",
+    ]);
+    let letters = ["a", "b", "ə", "%", "_"];
+    let mut rows = Vec::new();
+    for _ in 0..4000 {
+        let text: String = (0..random(6)).map(|_| letters[random(5)]).collect();
+        let null = |value: String, n: usize| if n == 0 { "NULL".into() } else { value };
+        rows.push(format!(
+            "({}, {}, {})",
+            null((random(400) as i64 - 200).to_string(), random(9)),
+            null(format!("{:?}", random(800) as f64 / 2.0 - 200.0), random(9)),
+            null(format!("'{text}'"), random(9)),
+        ));
+    }
+    let insert = format!("INSERT INTO t VALUES {}", rows.join(","));
+    plain.execute(&insert).unwrap();
+    indexed.execute(&insert).unwrap();
+
+    let mut used = 0;
+    for round in 0..1500 {
+        let mut condition = || {
+            let column = ["a", "f"][random(2)];
+            let mut number = || match random(12) {
+                0 => "NULL".to_string(),
+                1 => format!("{}.5", random(200)),
+                2 => "a".into(),
+                _ => (random(440) as i64 - 220).to_string(),
+            };
+            let (x, y, z) = (number(), number(), number());
+            let not = ["", "", "", "NOT "][random(4)];
+            match random(5) {
+                0 => format!("{column} {not}IN ({x}, {y}, {z})"),
+                1 => format!("{column} {not}BETWEEN {x} AND {y}"),
+                2 => format!("{column} >= {x}"),
+                _ => {
+                    let signs = ["a", "b", "ə", "%", "_", r"\%", r"\_"];
+                    let start: String = (0..2).map(|_| signs[random(3)]).collect();
+                    let pattern: String = (0..random(4)).map(|_| signs[random(7)]).collect();
+                    format!("s {not}LIKE '{start}{pattern}'")
+                }
+            }
+        };
+        let condition =
+            [condition(), condition()].join([" AND ", " OR "][usize::from(round % 5 == 4)]);
+        let sql = format!("SELECT * FROM t WHERE {condition}");
+        assert_eq!(query(&mut indexed, &sql), query(&mut plain, &sql), "{sql}");
+        let plan = query(&mut indexed, &format!("EXPLAIN {sql}"));
+        used += usize::from(plan[0].contains("index"));
+    }
+    assert!(used > 500, "{used}");
+}
+
+#[test]
+fn lists_ranges_and_prefixes_use_an_index() {
+    let rows: Vec<String> = (0..5000).map(|i| format!("({i}, 'name{i}')")).collect();
+    let mut db = database(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, s TEXT UNIQUE)",
+        &format!("INSERT INTO t VALUES {}", rows.join(",")),
+    ]);
+    for (condition, count) in [
+        ("id IN (4000, 9, 700, 9, NULL)", 3), // each row once
+        ("id BETWEEN 70 AND 75", 6),
+        ("id IN (1, 2, 3, 900) AND id BETWEEN 2 AND 50", 2),
+        ("s LIKE 'name123%'", 11),
+    ] {
+        let before = db.pages_read();
+        let found = query(&mut db, &format!("SELECT id FROM t WHERE {condition}"));
+        let pages = db.pages_read() - before;
+        assert_eq!(found.len(), count, "{condition}");
+        assert!(pages < 60, "{condition}: {pages} pages");
+    }
+}

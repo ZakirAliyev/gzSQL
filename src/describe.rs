@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::ast::{AggregateFunction, Expr, Select, SelectItem, Statement};
+use crate::ast::{AggregateFunction, Expr, Select, SelectItem, SelectList, Statement};
 use crate::engine::{Table, find_sources, no_table, scope_of, scope_of_sources};
 use crate::error::Result;
 use crate::expr::{ScopeTable, column_index, number_type, resolve};
@@ -29,19 +29,21 @@ pub fn describe(
         parameters: declared.to_vec(),
     };
     let find = |name: &String| tables.get(name).ok_or_else(|| no_table(name));
-    let mut columns = None;
+    let mut result = None;
     match statement {
-        Statement::Select(select) => columns = Some(types.select(tables, select)?),
+        Statement::Select(select) => result = Some(types.select(tables, select)?),
         Statement::Explain(select) => {
             types.select(tables, select)?;
-            columns = Some(vec![("plan".into(), DataType::Text)]);
+            result = Some(vec![("plan".into(), DataType::Text)]);
         }
         Statement::Insert {
             table,
             columns: names,
             rows,
+            returning,
         } => {
-            let columns = &find(table)?.columns;
+            let found = find(table)?;
+            let columns = &found.columns;
             let targets: Vec<usize> = match names {
                 None => (0..columns.len()).collect(),
                 Some(names) => names
@@ -51,9 +53,14 @@ pub fn describe(
             };
             for row in rows {
                 for (value, i) in row.iter().zip(&targets) {
-                    types.visit(value, &[])?;
-                    types.note(value, Some(columns[*i].data_type));
+                    if let Some(value) = value {
+                        types.visit(value, &[])?;
+                        types.note(value, Some(columns[*i].data_type));
+                    }
                 }
+            }
+            if let Some(list) = returning {
+                result = Some(types.output(list, &scope_of(table, found))?);
             }
         }
         Statement::Update {
@@ -75,13 +82,16 @@ pub fn describe(
         }
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
+        | Statement::DropTable { .. }
+        | Statement::DropIndex { .. }
+        | Statement::AlterTable { .. }
         | Statement::Begin
         | Statement::Commit
         | Statement::Rollback => {}
     }
     Ok(Description {
         parameters: types.parameters,
-        columns,
+        columns: result,
     })
 }
 
@@ -113,13 +123,22 @@ impl Types {
             self.note(count, Some(DataType::Int));
         }
 
-        let Some(items) = &select.columns else {
+        self.output(&select.columns, &scope)
+    }
+
+    /// The names and types of the result columns.
+    fn output(
+        &mut self,
+        list: &SelectList,
+        scope: &[ScopeTable],
+    ) -> Result<Vec<(String, DataType)>> {
+        let Some(items) = list else {
             let columns = scope.iter().flat_map(|t| t.columns);
             return Ok(columns.map(|c| (c.name.clone(), c.data_type)).collect());
         };
         let mut columns = Vec::new();
         for item in items {
-            let data_type = self.visit(&item.expr, &scope)?;
+            let data_type = self.visit(&item.expr, scope)?;
             // A bare NULL has no type; TEXT is as good as any.
             columns.push((output_name(item), data_type.unwrap_or(DataType::Text)));
         }
@@ -146,6 +165,37 @@ impl Types {
         }
     }
 
+    /// Visits `expr` and what it is compared with.
+    fn compared<'a>(
+        &mut self,
+        expr: &Expr,
+        others: impl IntoIterator<Item = &'a Expr>,
+        scope: &[ScopeTable],
+    ) -> Result<()> {
+        let data_type = self.visit(expr, scope)?;
+        let mut other_type = None;
+        for other in others {
+            other_type = number_type(other_type, self.visit(other, scope)?);
+            self.note(other, data_type);
+        }
+        self.note(expr, other_type);
+        Ok(())
+    }
+
+    /// Visits parts that together make one value, and returns its type.
+    fn same_type<'a, I: Iterator<Item = &'a Expr>>(
+        &mut self,
+        parts: impl Fn() -> I,
+        scope: &[ScopeTable],
+    ) -> Result<Option<DataType>> {
+        let mut data_type = None;
+        for part in parts() {
+            data_type = number_type(data_type, self.visit(part, scope)?);
+        }
+        parts().for_each(|part| self.note(part, data_type));
+        Ok(data_type)
+    }
+
     /// Returns the type of the expression and learns from its parts. Wrong
     /// types are not reported here but when the statement runs.
     fn visit(&mut self, expr: &Expr, scope: &[ScopeTable]) -> Result<Option<DataType>> {
@@ -161,25 +211,51 @@ impl Types {
             Expr::Literal(value) => value.data_type(),
             Expr::Math(first, rest) => {
                 let parts = || std::iter::once(&**first).chain(rest.iter().map(|(_, p)| p));
-                let mut data_type = None;
-                for part in parts() {
-                    data_type = number_type(data_type, self.visit(part, scope)?);
-                }
-                for part in parts() {
-                    self.note(part, data_type.or(Some(DataType::Float)));
-                }
-                data_type.or(Some(DataType::Float))
+                let data_type = self.same_type(parts, scope)?;
+                let data_type = data_type.or(Some(DataType::Float));
+                parts().for_each(|part| self.note(part, data_type));
+                data_type
             }
             Expr::Compare(left, _, right) => {
-                let left_type = self.visit(left, scope)?;
-                let right_type = self.visit(right, scope)?;
-                self.note(left, right_type);
-                self.note(right, left_type);
+                self.compared(left, [&**right], scope)?;
                 bool_type
             }
             Expr::IsNull { expr, .. } => {
                 self.visit(expr, scope)?;
                 bool_type
+            }
+            Expr::Like { expr, pattern, .. } => {
+                for part in [expr, pattern] {
+                    self.visit(part, scope)?;
+                    self.note(part, Some(DataType::Text));
+                }
+                bool_type
+            }
+            Expr::In { expr, list, .. } => {
+                self.compared(expr, list.iter(), scope)?;
+                bool_type
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                self.compared(expr, [&**low, &**high], scope)?;
+                bool_type
+            }
+            Expr::Case {
+                operand,
+                branches,
+                otherwise,
+            } => {
+                let when = branches.iter().map(|(when, _)| when);
+                match operand {
+                    Some(operand) => self.compared(operand, when, scope)?,
+                    None => self.conditions(when, scope)?,
+                }
+                let results = || {
+                    let then = branches.iter().map(|(_, then)| then);
+                    then.chain(otherwise.as_deref())
+                };
+                self.same_type(results, scope)?
             }
             Expr::Not(expr) => {
                 self.conditions([&**expr], scope)?;
@@ -189,7 +265,9 @@ impl Types {
                 self.conditions(parts, scope)?;
                 bool_type
             }
-            Expr::Aggregate(function, argument) => {
+            Expr::Aggregate {
+                function, argument, ..
+            } => {
                 let mut data_type = None;
                 if let Some(argument) = argument {
                     data_type = self.visit(argument, scope)?;
@@ -209,7 +287,8 @@ pub fn output_name(item: &SelectItem) -> String {
     match (&item.alias, &item.expr) {
         (Some(alias), _) => alias.clone(),
         (None, Expr::Column(column)) => column.name.clone(),
-        (None, Expr::Aggregate(function, _)) => function.to_string(),
+        (None, Expr::Aggregate { function, .. }) => function.to_string(),
+        (None, Expr::Case { .. }) => "case".into(),
         (None, _) => "expr".into(),
     }
 }

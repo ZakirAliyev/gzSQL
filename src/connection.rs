@@ -221,8 +221,7 @@ impl<'a> Connection<'a> {
             self.run(Statement::Begin)?;
         }
         for statement in statements {
-            let is_explain = matches!(statement, Statement::Explain(_));
-            if let Err(e) = self.run_and_send(statement, is_explain) {
+            if let Err(e) = self.run_and_send(statement) {
                 if together {
                     self.run(Statement::Rollback)?;
                 }
@@ -235,9 +234,10 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    fn run_and_send(&mut self, statement: Statement, is_explain: bool) -> Done {
+    fn run_and_send(&mut self, statement: Statement) -> Done {
+        let rows_tag = rows_tag(&statement);
         let (output, columns) = self.run(statement)?;
-        let tag = tag(&output, is_explain);
+        let tag = tag(&output, rows_tag);
         if let (Output::Rows { rows, .. }, Some(columns)) = (output, columns) {
             let binary = vec![false; columns.len()];
             self.send_columns(&columns, &binary)?;
@@ -381,7 +381,7 @@ impl<'a> Connection<'a> {
             return self.send(b'I', |_| {});
         }
         if let Some(statement) = portal.statement.take() {
-            let is_explain = matches!(statement, Statement::Explain(_));
+            let rows_tag = rows_tag(&statement);
             let (output, _) = self.run(statement)?;
             if !fits(&output, portal.columns.as_deref()) {
                 return Err(Error::Query(
@@ -389,7 +389,7 @@ impl<'a> Connection<'a> {
                 )
                 .into());
             }
-            portal.tag = tag(&output, is_explain);
+            portal.tag = tag(&output, rows_tag);
             if let Output::Rows { rows, .. } = output {
                 portal.rows = rows.into();
             }
@@ -489,6 +489,8 @@ impl<'a> Connection<'a> {
         let code = match error {
             Error::Syntax(_) => "42601",
             Error::Query(_) => "42000",
+            Error::NotUnique(_) => "23505",
+            Error::IsNull(_) => "23502",
             Error::Corrupt(_) => "XX001",
             Error::Io(_) => "58030",
             Error::Busy => "55P03",
@@ -496,7 +498,8 @@ impl<'a> Connection<'a> {
         };
         let mut out = Vec::new();
         let text = match error {
-            Error::Query(text) => text.clone(), // clients add "ERROR:" themselves
+            // Clients add "ERROR:" themselves.
+            Error::Query(text) | Error::NotUnique(text) | Error::IsNull(text) => text.clone(),
             other => other.to_string(),
         };
         error_message(&mut out, "ERROR", code, &text);
@@ -546,20 +549,33 @@ fn fits(output: &Output, expected: Option<&[(String, DataType)]>) -> bool {
         })
 }
 
+/// What the tag of a statement that returns rows begins with.
+fn rows_tag(statement: &Statement) -> &'static str {
+    match statement {
+        Statement::Insert { .. } => "INSERT 0", // the 0 is historical
+        Statement::Explain(_) => "EXPLAIN",
+        _ => "SELECT",
+    }
+}
+
 /// What the client shows after a statement, such as "INSERT 0 5".
-fn tag(output: &Output, is_explain: bool) -> String {
+fn tag(output: &Output, rows_tag: &str) -> String {
     match output {
         Output::Nothing => String::new(),
         Output::TableCreated => "CREATE TABLE".into(),
         Output::IndexCreated => "CREATE INDEX".into(),
-        Output::Inserted(n) => format!("INSERT 0 {n}"), // the 0 is historical
+        Output::TableDropped => "DROP TABLE".into(),
+        Output::IndexDropped => "DROP INDEX".into(),
+        Output::TableAltered => "ALTER TABLE".into(),
+        Output::Skipped(tag) => (*tag).into(),
+        Output::Inserted(n) => format!("INSERT 0 {n}"),
         Output::Updated(n) => format!("UPDATE {n}"),
         Output::Deleted(n) => format!("DELETE {n}"),
         Output::Begun => "BEGIN".into(),
         Output::Committed => "COMMIT".into(),
         Output::RolledBack => "ROLLBACK".into(),
-        Output::Rows { .. } if is_explain => "EXPLAIN".into(),
-        Output::Rows { rows, .. } => format!("SELECT {}", rows.len()),
+        Output::Rows { .. } if rows_tag == "EXPLAIN" => rows_tag.into(),
+        Output::Rows { rows, .. } => format!("{rows_tag} {}", rows.len()),
     }
 }
 

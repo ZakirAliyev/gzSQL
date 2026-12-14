@@ -226,6 +226,23 @@ pub fn delete(pager: &mut Pager, root: &mut PageId, key: &[u8]) -> Result<bool> 
     Ok(true)
 }
 
+/// Gives up all pages of a tree. Its root must not be used afterwards.
+pub fn clear(pager: &mut Pager, root: PageId) -> Result<()> {
+    if root == NONE {
+        return Ok(());
+    }
+    let node = Node::read(pager, root)?;
+    for i in 0..node.count() {
+        if node.is_leaf() {
+            release_overflow(pager, &node, i)?;
+        } else {
+            clear(pager, node.child(i))?;
+        }
+    }
+    pager.release(root);
+    Ok(())
+}
+
 /// Returns the node's new page, or `NONE` inside if nothing is left of it.
 /// `None` means that the key was not found.
 fn delete_below(pager: &mut Pager, id: PageId, key: &[u8]) -> Result<Option<PageId>> {
