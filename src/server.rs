@@ -24,6 +24,9 @@ use crate::connection;
 use crate::describe::Description;
 use crate::engine::{Collected, Database, Output, Receiver as RowReceiver, Snapshot};
 use crate::error::{Error, Result};
+use crate::login::{self, Verifier};
+use crate::sha256::Hash;
+use crate::users::Role;
 use crate::value::DataType;
 
 /// How long a write waits for the transaction of another connection.
@@ -38,12 +41,12 @@ pub const STACK_SIZE: usize = 32 << 20;
 pub type ConnectionId = u32;
 
 /// Runs until the program is stopped, on the thread that calls it (see
-/// `STACK_SIZE`). There are no passwords, so the listener
-/// must only accept connections from this computer.
+/// `STACK_SIZE`). Nothing is encrypted, so the listener must only accept
+/// connections from this computer.
 pub fn serve(db: Database, listener: TcpListener) -> Result<()> {
     if !listener.local_addr()?.ip().is_loopback() {
         return Err(Error::Query(
-            "the server has no passwords, so it only listens on this computer".into(),
+            "the connections are not encrypted, so the server only listens on this computer".into(),
         ));
     }
     let (jobs, inbox) = channel();
@@ -52,6 +55,7 @@ pub fn serve(db: Database, listener: TcpListener) -> Result<()> {
         cancel_flag: db.cancel_flag(),
         clients: Mutex::new(HashMap::new()),
         snapshot: Mutex::new(Arc::new(db.snapshot())),
+        secret: login::random()?,
     });
     let for_connections = shared.clone();
     thread::spawn(move || accept(&listener, &jobs, &for_connections));
@@ -82,12 +86,13 @@ fn accept(listener: &TcpListener, jobs: &Sender<Job>, shared: &Arc<Shared>) {
         let link = Link {
             id: last_id,
             secret,
+            role: Role::Guest,
             jobs: jobs.clone(),
             shared: shared.clone(),
         };
         // If no thread can be started, `link` is dropped, which cleans up.
         let builder = thread::Builder::new().stack_size(STACK_SIZE);
-        let _ = builder.spawn(move || connection::run(stream, &link));
+        let _ = builder.spawn(move || connection::run(stream, link));
     }
 }
 
@@ -101,6 +106,8 @@ struct Shared {
     clients: Mutex<HashMap<ConnectionId, Client>>,
     /// The data as of the last commit.
     snapshot: Mutex<Arc<Snapshot>>,
+    /// See `Verifier::fake`.
+    secret: Hash,
 }
 
 /// An open connection.
@@ -146,9 +153,21 @@ impl Shared {
 pub struct Link {
     pub id: ConnectionId,
     pub secret: u32,
+    /// In whose name its statements run.
+    role: Role,
     jobs: Sender<Job>,
     shared: Arc<Shared>,
 }
+
+/// A client that has yet to prove that it knows the password.
+pub struct Login {
+    pub verifier: Verifier,
+    /// `None` if there is no such user.
+    role: Option<Role>,
+}
+
+/// Whoever tries passwords has to wait this long after each.
+const AFTER_WRONG_PASSWORD: Duration = Duration::from_millis(500);
 
 /// The answer to a statement.
 pub struct Finished {
@@ -160,10 +179,47 @@ pub struct Finished {
 }
 
 impl Link {
+    /// `None` if there are no users, so that no password is needed.
+    pub fn begin_login(&self, name: &str) -> Option<Login> {
+        let snapshot = self.snapshot();
+        let users = snapshot.users();
+        if users.is_empty() {
+            return None;
+        }
+        Some(match users.get(name) {
+            Some(user) => Login {
+                verifier: user.password.clone(),
+                role: Some(Role::User {
+                    name: name.to_string(),
+                    stamp: user.stamp,
+                }),
+            },
+            None => Login {
+                verifier: Verifier::fake(&self.shared.secret, name),
+                role: None,
+            },
+        })
+    }
+
+    /// From here on, the statements run in the name of the user. Gives the
+    /// proof that the server knows the user. See `Verifier::check`.
+    pub fn finish_login(&mut self, login: Login, said: &[u8], proof: &[u8]) -> Result<Hash> {
+        match (login.verifier.check(said, proof), login.role) {
+            (Some(answer), Some(role)) => {
+                self.role = role;
+                Ok(answer)
+            }
+            _ => {
+                thread::sleep(AFTER_WRONG_PASSWORD);
+                Err(Error::Login("wrong user name or password".into()))
+            }
+        }
+    }
+
     /// Runs a statement on the database thread.
     pub fn execute(&self, statement: Statement) -> Result<Finished> {
         let (reply, answer) = channel();
-        self.send(Work::Run(statement, reply))?;
+        self.send(Work::Run(self.role.clone(), statement, reply))?;
         answer.recv().map_err(|_| stopped())
     }
 
@@ -183,19 +239,30 @@ impl Link {
         // A new flag each time, so that a late cancel cannot hit the next one.
         let cancel = Arc::new(AtomicBool::new(false));
         self.shared.set_query(self.id, Some(cancel.clone()));
-        let result = snapshot.query(statement, cancel, receiver);
+        let result = snapshot.query(&self.role, statement, cancel, receiver);
         self.shared.set_query(self.id, None);
         result
     }
 
-    /// Describes a statement as it looks inside the open transaction.
+    /// Describes a statement. Inside a transaction only the database thread
+    /// knows how the tables look.
     pub fn describe(
         &self,
+        in_transaction: bool,
         statement: Statement,
         declared: Vec<Option<DataType>>,
     ) -> Result<Description> {
+        if !in_transaction {
+            let snapshot = self.snapshot();
+            return snapshot.describe(&self.role, &statement, &declared);
+        }
         let (reply, answer) = channel();
-        self.send(Work::Describe(statement, declared, reply))?;
+        self.send(Work::Describe(
+            self.role.clone(),
+            statement,
+            declared,
+            reply,
+        ))?;
         answer.recv().map_err(|_| stopped())?
     }
 
@@ -241,8 +308,9 @@ struct Job {
 }
 
 enum Work {
-    Run(Statement, Sender<Finished>),
+    Run(Role, Statement, Sender<Finished>),
     Describe(
+        Role,
         Statement,
         Vec<Option<DataType>>,
         Sender<Result<Description>>,
@@ -253,6 +321,7 @@ enum Work {
 /// A statement that must wait for another connection's transaction.
 struct Waiting {
     from: ConnectionId,
+    role: Role,
     statement: Statement,
     reply: Sender<Finished>,
     until: Instant,
@@ -290,20 +359,22 @@ impl Worker {
 
     fn handle(&mut self, Job { from, work }: Job) {
         match work {
-            Work::Run(statement, reply) => {
+            Work::Run(role, statement, reply) => {
                 if self.must_wait(from, &statement) {
                     let until = Instant::now() + MAX_WAIT;
                     self.waiting.push_back(Waiting {
                         from,
+                        role,
                         statement,
                         reply,
                         until,
                     });
                 } else {
-                    self.execute(from, statement, &reply);
+                    self.execute(from, role, statement, &reply);
                 }
             }
-            Work::Describe(statement, declared, reply) => {
+            Work::Describe(role, statement, declared, reply) => {
+                self.db.set_role(role);
                 let _ = reply.send(self.db.describe(&statement, &declared));
             }
             Work::Disconnect => {
@@ -336,7 +407,7 @@ impl Worker {
                     in_transaction: false,
                 });
             } else {
-                self.execute(next.from, next.statement, &next.reply);
+                self.execute(next.from, next.role, next.statement, &next.reply);
             }
         }
     }
@@ -351,7 +422,14 @@ impl Worker {
         self.is_outside(from) && !is_error
     }
 
-    fn execute(&mut self, from: ConnectionId, statement: Statement, reply: &Sender<Finished>) {
+    fn execute(
+        &mut self,
+        from: ConnectionId,
+        role: Role,
+        statement: Statement,
+        reply: &Sender<Finished>,
+    ) {
+        self.db.set_role(role);
         let is_outside = self.is_outside(from);
         {
             let mut running = lock(&self.shared.running);
@@ -393,7 +471,7 @@ impl Worker {
     /// Also gives the columns if the statement returns rows.
     fn run_statement(&mut self, statement: Statement) -> Result<(Columns, Output)> {
         match &statement {
-            Statement::Select(_) | Statement::Explain(_) => {
+            _ if statement.is_query() => {
                 let mut found = Collected::default();
                 self.db.query(&statement, &mut found)?;
                 let names = found.columns.iter().map(|(name, _)| name.clone());

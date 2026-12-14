@@ -151,6 +151,27 @@ fn steps() -> Vec<Vec<String>> {
     ]
 }
 
+/// Apart from the others, because it takes time to make a password.
+fn steps_with_users() -> Vec<Vec<String>> {
+    let step = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    vec![
+        step(&["CREATE TABLE t (a INT)"]),
+        step(&["CREATE VIEW v AS SELECT * FROM t"]),
+        step(&["CREATE USER root PASSWORD 'x' SUPERUSER"]),
+        step(&[
+            "BEGIN",
+            "CREATE USER ali PASSWORD 'x'",
+            "GRANT SELECT ON t, v TO ali, root",
+            "COMMIT",
+        ]),
+        step(&["REVOKE SELECT ON v FROM root"]),
+        // These take the rights too.
+        step(&["DROP VIEW v"]),
+        step(&["DROP TABLE t"]),
+        step(&["DROP USER ali"]),
+    ]
+}
+
 fn run(db: &mut Database, step: &[String]) -> Result<(), Error> {
     for sql in step {
         match db.execute(sql) {
@@ -169,6 +190,9 @@ fn dump(db: &mut Database) -> Vec<String> {
     for (name, view) in db.views() {
         lines.push(format!("{name} {}", view.sql));
     }
+    for (name, user) in db.users() {
+        lines.push(format!("{name} {} {:?}", user.superuser, user.rights));
+    }
     for (name, table) in db.tables().clone() {
         lines.push(format!("{name} {:?}", table.columns));
         lines.push(format!("{:?}", table.foreign_keys));
@@ -184,11 +208,11 @@ fn dump(db: &mut Database) -> Vec<String> {
 }
 
 /// states[i] is the content after the first i steps.
-fn states() -> Vec<Vec<String>> {
+fn states(steps: &[Vec<String>]) -> Vec<Vec<String>> {
     let mut db = open(&SimDisk::default());
     let mut states = vec![dump(&mut db)];
-    for step in steps() {
-        run(&mut db, &step).unwrap();
+    for step in steps {
+        run(&mut db, step).unwrap();
         states.push(dump(&mut db));
     }
     states
@@ -196,7 +220,12 @@ fn states() -> Vec<Vec<String>> {
 
 #[test]
 fn a_power_cut_at_any_moment_keeps_every_confirmed_step() {
-    let (steps, states) = (steps(), states());
+    cut_power(&steps(), 12);
+    cut_power(&steps_with_users(), 3);
+}
+
+fn cut_power(steps: &[Vec<String>], attempts: usize) {
+    let states = states(steps);
     let disk = SimDisk::default();
     let mut db = open(&disk);
     // confirmed[i] = length of the history when step i was confirmed
@@ -224,7 +253,7 @@ fn a_power_cut_at_any_moment_keeps_every_confirmed_step() {
             .map_or(0, |i| i + 1);
         let sure = confirmed.iter().filter(|at| **at <= cut).count();
 
-        for attempt in 0..12 {
+        for attempt in 0..attempts {
             let mut bytes = Vec::new();
             for (i, op) in history[..cut].iter().enumerate() {
                 let Op::Write(at, data) = op else { continue };
@@ -266,7 +295,12 @@ fn a_power_cut_at_any_moment_keeps_every_confirmed_step() {
 
 #[test]
 fn a_failed_write_leaves_the_database_consistent() {
-    let (steps, states) = (steps(), states());
+    fail_writes(&steps());
+    fail_writes(&steps_with_users());
+}
+
+fn fail_writes(steps: &[Vec<String>]) {
+    let states = states(steps);
     for i in 0..steps.len() {
         for fail_after in 0.. {
             let disk = SimDisk::default();

@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::functions::Function;
+use crate::users::Right;
 use crate::value::{DataType, DecimalSize, Value};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -136,12 +137,56 @@ pub enum Statement {
         table: String,
         filter: Option<Expr>,
     },
+    CreateUser {
+        name: String,
+        password: String,
+        superuser: bool,
+        if_not_exists: bool,
+    },
+    /// `None` leaves something as it is.
+    AlterUser {
+        name: String,
+        password: Option<String>,
+        superuser: Option<bool>,
+    },
+    DropUser {
+        name: String,
+        if_exists: bool,
+    },
+    /// GRANT, or REVOKE if `takes` is set.
+    Grant {
+        takes: bool,
+        rights: Vec<Right>,
+        /// Tables and views.
+        on: Vec<String>,
+        users: Vec<String>,
+    },
     Begin,
     Commit,
     Rollback,
     Select(Query),
     /// Shows how the query would run.
     Explain(Query),
+    Show(Show),
+    /// Forgets a prepared statement, or all. Only the PostgreSQL protocol has
+    /// such.
+    Deallocate(Option<String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Show {
+    Tables,
+    Users,
+}
+
+impl Statement {
+    /// Whether it only reads and returns rows.
+    pub fn is_query(&self) -> bool {
+        matches!(
+            self,
+            Statement::Select(_) | Statement::Explain(_) | Statement::Show(_)
+        )
+    }
 }
 
 #[derive(Debug, PartialEq)]

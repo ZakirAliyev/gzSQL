@@ -17,6 +17,7 @@ use crate::group::{Aggregate, Grouping};
 use crate::parser::{MAX_QUERIES, parse_query};
 use crate::plan::{MAX_TABLES, Source, SourceKind};
 use crate::query::{Body, Branch, Columns, Plan, Query, Select};
+use crate::users::{Access, Right};
 use crate::value::{DataType, Value, common_type};
 use crate::window::Window;
 
@@ -70,6 +71,8 @@ type BoundBody = (Body, Vec<(Bound, bool)>, Columns);
 
 pub struct Binder<'a> {
     catalog: &'a Catalog,
+    /// What the user may read. Inside a view it is everything.
+    access: Access<'a>,
     /// What NOW() gives.
     now: i64,
     /// While a statement is described but not run: what is known about the
@@ -87,9 +90,10 @@ pub struct Binder<'a> {
 }
 
 impl<'a> Binder<'a> {
-    pub fn new(catalog: &'a Catalog) -> Binder<'a> {
+    pub fn new(catalog: &'a Catalog, access: Access<'a>) -> Binder<'a> {
         Binder {
             catalog,
+            access,
             now: datetime::now(),
             parameters: None,
             levels: Vec::new(),
@@ -470,10 +474,13 @@ impl<'a> Binder<'a> {
                 let mut named = self.named.iter().rev();
                 if let Some((_, query)) = named.find(|(known, _)| known == name) {
                     nested(query, true)
-                } else if self.catalog.views.contains_key(name) {
+                } else if let Some(view) = self.catalog.views.get(name) {
+                    self.access.check(Right::Select, view.id, name)?;
                     nested(&self.view(name)?, false)
                 } else {
-                    SourceKind::Table(self.catalog.table(name)?.clone())
+                    let table = self.catalog.table(name)?;
+                    self.access.check(Right::Select, table.id, name)?;
+                    SourceKind::Table(table.clone())
                 }
             }
         };
@@ -495,6 +502,7 @@ impl<'a> Binder<'a> {
         // Nothing of the query around it is visible inside.
         let levels = std::mem::take(&mut self.levels);
         let named = std::mem::take(&mut self.named);
+        let access = std::mem::replace(&mut self.access, Access::All);
         let bound = parse_query(&view.sql)
             .and_then(|query| self.bind_nested(&query, view.columns.as_deref()));
         let bound = bound.map_err(|e| match e {
@@ -503,6 +511,7 @@ impl<'a> Binder<'a> {
         })?;
         self.levels = levels;
         self.named = named;
+        self.access = access;
         self.views.insert(name.to_string(), bound.query.clone());
         Ok(bound.query)
     }

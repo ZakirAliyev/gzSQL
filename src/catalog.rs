@@ -1,4 +1,4 @@
-//! The tables and views of a database. (How they are stored is in `codec`.)
+//! The tables, views and users of a database. (How they are stored is in `codec`.)
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -7,6 +7,7 @@ use crate::ast::{Column, Default, IndexKind, OnDelete};
 use crate::datetime;
 use crate::error::{Error, Result};
 use crate::pager::PageId;
+use crate::users::User;
 use crate::value::{DataType, Value};
 
 #[derive(Debug, Clone)]
@@ -51,11 +52,12 @@ pub struct StoredView {
     pub sql: String,
 }
 
-/// Tables and views share their names and their numbers.
+/// Tables and views share their names, and the numbers are shared by all.
 #[derive(Debug, Clone, std::default::Default)]
 pub struct Catalog {
     pub tables: BTreeMap<String, Arc<Table>>,
     pub views: BTreeMap<String, Arc<StoredView>>,
+    pub users: BTreeMap<String, Arc<User>>,
 }
 
 impl Catalog {
@@ -76,7 +78,8 @@ impl Catalog {
     pub fn next_id(&self) -> u64 {
         let tables = self.tables.values().map(|t| t.id);
         let views = self.views.values().map(|v| v.id);
-        tables.chain(views).max().unwrap_or(0) + 1
+        let users = self.users.values().map(|u| u.id);
+        tables.chain(views).chain(users).max().unwrap_or(0) + 1
     }
 
     pub fn check_is_new(&self, name: &str) -> Result<()> {
@@ -88,6 +91,27 @@ impl Catalog {
             return Ok(());
         };
         Err(Error::Query(format!("{kind} \"{name}\" already exists")))
+    }
+
+    pub fn user(&self, name: &str) -> Result<&Arc<User>> {
+        let user = self.users.get(name);
+        user.ok_or_else(|| Error::Query(format!("no user \"{name}\"")))
+    }
+
+    /// The number of a table or view.
+    pub fn id_of(&self, name: &str) -> Result<u64> {
+        match self.views.get(name) {
+            Some(view) => Ok(view.id),
+            None => Ok(self.table(name)?.id),
+        }
+    }
+
+    /// The name of a table or view.
+    pub fn name_of(&self, id: u64) -> Option<&String> {
+        let mut views = self.views.iter();
+        let view = views.find(|(_, view)| view.id == id);
+        let table = || self.table_by_id(id).map(|(name, _)| name);
+        view.map(|(name, _)| name).or_else(table)
     }
 
     /// The table of an index, and its position there.

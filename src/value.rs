@@ -219,6 +219,18 @@ impl Value {
         }
     }
 
+    /// Checks a value that a client has made: what the database keeps must be
+    /// possible, and JSON in its normal form.
+    pub fn checked(self) -> Option<Value> {
+        Some(match self {
+            Value::Float(n) => n.is_finite().then_some(Value::Float(n))?,
+            Value::Date(days) => Value::Date(datetime::valid_date(days.into())?),
+            Value::Timestamp(micros) => Value::Timestamp(datetime::valid_timestamp(micros)?),
+            Value::Json(text) => Value::Json(Json::parse(&text)?.to_text()),
+            other => other,
+        })
+    }
+
     /// Reads text that a person or a client wrote.
     pub fn parse(text: &str, data_type: DataType) -> Option<Value> {
         let trimmed = text.trim();

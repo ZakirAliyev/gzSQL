@@ -27,12 +27,13 @@ pub struct FileDisk(File);
 impl FileDisk {
     /// Opens or creates the file and locks it against other processes.
     pub fn open(path: &Path) -> Result<FileDisk> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        // Whoever can read the file needs no password, so a new one is only
+        // for its owner.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(path)?;
         match file.try_lock() {
             Ok(()) => Ok(FileDisk(file)),
             Err(TryLockError::WouldBlock) => Err(Error::Query(

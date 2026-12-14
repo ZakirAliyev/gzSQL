@@ -29,17 +29,20 @@ use crate::catalog::{
 use crate::changes::{Changes, check_references, missing_entry, not_unique};
 use crate::codec::{
     MAX_INDEX_COLUMNS, Stored, decode_id, decode_row, decode_stored, decode_used, encode_row,
-    encode_table, encode_view, entry_key, is_cut, split_entry, text_limit,
+    encode_table, encode_user, encode_view, entry_key, is_cut, split_entry, text_limit,
 };
 use crate::describe::{self, Description};
 use crate::disk::{Disk, FileDisk};
 use crate::error::{Error, Result};
 use crate::exec::{matching_ids, read_row};
 use crate::expr::{Bound, NoQueries};
+use crate::login::{self, Verifier};
 use crate::pager::{NONE, PageId, Pager, Version};
 use crate::parser::parse;
 use crate::query;
+use crate::show;
 use crate::sort::Sorter;
+use crate::users::{Access, Right, Rights, Role, User};
 use crate::value::{DataType, Value};
 
 /// 64 MB of pages.
@@ -59,6 +62,12 @@ pub enum Output {
     IndexDropped,
     ViewDropped,
     TableAltered,
+    UserCreated,
+    UserAltered,
+    UserDropped,
+    Granted,
+    Revoked,
+    Deallocated,
     /// IF EXISTS or IF NOT EXISTS left nothing to do. Holds what would have
     /// been done, such as "DROP TABLE".
     Skipped(&'static str),
@@ -72,6 +81,36 @@ pub enum Output {
         columns: Vec<String>,
         rows: Vec<Vec<Value>>,
     },
+}
+
+impl Output {
+    /// What was done, and to how many rows if that has a meaning.
+    pub fn summary(&self) -> (&'static str, Option<usize>) {
+        match self {
+            Output::Nothing => ("", None),
+            Output::TableCreated => ("CREATE TABLE", None),
+            Output::IndexCreated => ("CREATE INDEX", None),
+            Output::ViewCreated => ("CREATE VIEW", None),
+            Output::TableDropped => ("DROP TABLE", None),
+            Output::IndexDropped => ("DROP INDEX", None),
+            Output::ViewDropped => ("DROP VIEW", None),
+            Output::TableAltered => ("ALTER TABLE", None),
+            Output::UserCreated => ("CREATE USER", None),
+            Output::UserAltered => ("ALTER USER", None),
+            Output::UserDropped => ("DROP USER", None),
+            Output::Granted => ("GRANT", None),
+            Output::Revoked => ("REVOKE", None),
+            Output::Deallocated => ("DEALLOCATE", None),
+            Output::Skipped(_) => ("SKIPPED", None),
+            Output::Inserted(n) => ("INSERT", Some(*n)),
+            Output::Updated(n) => ("UPDATE", Some(*n)),
+            Output::Deleted(n) => ("DELETE", Some(*n)),
+            Output::Begun => ("BEGIN", None),
+            Output::Committed => ("COMMIT", None),
+            Output::RolledBack => ("ROLLBACK", None),
+            Output::Rows { rows, .. } => ("SELECT", Some(rows.len())),
+        }
+    }
 }
 
 /// Takes the result of a query, piece by piece. `Break` means that nothing more
@@ -108,6 +147,7 @@ pub struct Database {
     catalog_root: PageId,
     /// The catalog as it was at BEGIN, while a transaction is open.
     before_begin: Option<Arc<Catalog>>,
+    role: Role,
 }
 
 /// The data as of one commit. Threads can read it while the database changes;
@@ -121,34 +161,50 @@ impl Snapshot {
     /// See `Database::describe`.
     pub fn describe(
         &self,
+        role: &Role,
         statement: &Statement,
         declared: &[Option<DataType>],
     ) -> Result<Description> {
-        describe::describe(&self.catalog, statement, declared)
+        let access = self.catalog.access(role.for_statement(statement))?;
+        describe::describe(&self.catalog, access, statement, declared)
     }
 
-    /// Runs SELECT or EXPLAIN. Setting `cancelled` stops it.
+    pub fn users(&self) -> &BTreeMap<String, Arc<User>> {
+        &self.catalog.users
+    }
+
+    /// Runs SELECT, EXPLAIN or SHOW. Setting `cancelled` stops it.
     pub fn query(
         &self,
+        role: &Role,
         statement: &Statement,
         cancelled: Arc<AtomicBool>,
         receiver: &mut dyn Receiver,
     ) -> Result<()> {
         let mut pager = self.version.reader(cancelled);
-        run_query(&mut pager, &self.catalog, statement, receiver)
+        let access = self.catalog.access(role)?;
+        run_query(&mut pager, &self.catalog, access, statement, receiver)
     }
 }
 
 fn run_query(
     pager: &mut Pager,
     catalog: &Catalog,
+    access: Access,
     statement: &Statement,
     receiver: &mut dyn Receiver,
 ) -> Result<()> {
+    if let Statement::Show(what) = statement {
+        let _ = receiver.columns(show::columns(*what));
+        for row in show::rows(*what, catalog, access) {
+            let _ = receiver.row(row);
+        }
+        return Ok(());
+    }
     let (Statement::Select(query) | Statement::Explain(query)) = statement else {
         return Err(Error::Query("this is not a query".into()));
     };
-    let query = Binder::new(catalog).bind_query(query)?;
+    let query = Binder::new(catalog, access).bind_query(query)?;
     if let Statement::Explain(_) = statement {
         let lines = query::explain(pager, &query)?;
         let _ = receiver.columns(vec![("plan".into(), DataType::Text)]);
@@ -179,6 +235,7 @@ impl Database {
             match decode_stored(decode_id(&key)?, &value)? {
                 Stored::Table(name, table) => drop(catalog.tables.insert(name, Arc::new(table))),
                 Stored::View(name, view) => drop(catalog.views.insert(name, Arc::new(view))),
+                Stored::User(name, user) => drop(catalog.users.insert(name, Arc::new(user))),
             }
         }
         Ok(Database {
@@ -186,7 +243,14 @@ impl Database {
             catalog: Arc::new(catalog),
             catalog_root: root,
             before_begin: None,
+            role: Role::Owner,
         })
+    }
+
+    /// Runs the next statements in the name of somebody. Without this they may
+    /// do everything.
+    pub fn set_role(&mut self, role: Role) {
+        self.role = role;
     }
 
     pub fn tables(&self) -> &BTreeMap<String, Arc<Table>> {
@@ -200,6 +264,10 @@ impl Database {
 
     pub fn views(&self) -> &BTreeMap<String, Arc<StoredView>> {
         &self.catalog.views
+    }
+
+    pub fn users(&self) -> &BTreeMap<String, Arc<User>> {
+        &self.catalog.users
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -220,6 +288,7 @@ impl Database {
     }
 
     pub fn run(&mut self, statement: Statement) -> Result<Output> {
+        self.check_rights(&statement)?;
         match statement {
             Statement::CreateTable {
                 name,
@@ -298,7 +367,40 @@ impl Database {
             Statement::Begin => self.begin(),
             Statement::Commit => self.commit(),
             Statement::Rollback => self.rollback(),
-            Statement::Select(_) | Statement::Explain(_) => {
+            Statement::CreateUser {
+                name,
+                if_not_exists,
+                ..
+            } if if_not_exists && self.catalog.users.contains_key(&name) => {
+                Ok(Output::Skipped("CREATE USER"))
+            }
+            Statement::CreateUser {
+                name,
+                password,
+                superuser,
+                ..
+            } => self.create_user(name, &password, superuser),
+            Statement::AlterUser {
+                name,
+                password,
+                superuser,
+            } => self.alter_user(name, password.as_deref(), superuser),
+            Statement::DropUser { name, if_exists }
+                if if_exists && !self.catalog.users.contains_key(&name) =>
+            {
+                Ok(Output::Skipped("DROP USER"))
+            }
+            Statement::DropUser { name, .. } => self.drop_user(&name),
+            Statement::Grant {
+                takes,
+                rights,
+                on,
+                users,
+            } => self.grant(takes, Rights::of(&rights), &on, &users),
+            Statement::Deallocate(_) => Err(Error::Query(
+                "only connections of PostgreSQL clients have prepared statements".into(),
+            )),
+            Statement::Select(_) | Statement::Explain(_) | Statement::Show(_) => {
                 let mut found = Collected::default();
                 self.query(&statement, &mut found)?;
                 let columns = found.columns.into_iter();
@@ -310,10 +412,37 @@ impl Database {
         }
     }
 
-    /// Runs SELECT or EXPLAIN without keeping the whole result in memory. It
+    /// Rights on rows are checked later, where it is known what is read.
+    fn check_rights(&self, statement: &Statement) -> Result<()> {
+        let access = self.catalog.access(self.role.for_statement(statement))?;
+        match statement {
+            Statement::Begin
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::Insert { .. }
+            | Statement::Update { .. }
+            | Statement::Delete { .. }
+            | Statement::Deallocate(_) => Ok(()),
+            _ if statement.is_query() => Ok(()),
+            // Everybody may change their own password.
+            Statement::AlterUser {
+                name,
+                superuser: None,
+                ..
+            } if matches!(access, Access::Only(own, _) if own == name) => Ok(()),
+            _ => access.check_superuser(),
+        }
+    }
+
+    fn access(&self) -> Result<Access<'_>> {
+        self.catalog.access(&self.role)
+    }
+
+    /// Runs SELECT, EXPLAIN or SHOW without keeping the whole result in memory. It
     /// sees the changes of the open transaction.
     pub fn query(&mut self, statement: &Statement, receiver: &mut dyn Receiver) -> Result<()> {
-        run_query(&mut self.pager, &self.catalog, statement, receiver)
+        let access = self.catalog.access(&self.role)?;
+        run_query(&mut self.pager, &self.catalog, access, statement, receiver)
     }
 
     /// Sorting more than this many bytes of rows uses temporary files.
@@ -342,7 +471,8 @@ impl Database {
         statement: &Statement,
         declared: &[Option<DataType>],
     ) -> Result<Description> {
-        describe::describe(&self.catalog, statement, declared)
+        let access = self.catalog.access(self.role.for_statement(statement))?;
+        describe::describe(&self.catalog, access, statement, declared)
     }
 
     /// Set this to true from any thread to stop the running statement. It must
@@ -463,7 +593,7 @@ impl Database {
         // Binding finds mistakes now and not at the first use.
         let mut catalog = Catalog::clone(&self.catalog);
         catalog.views.insert(name.clone(), Arc::new(view.clone()));
-        Binder::new(&catalog).view(&name)?;
+        Binder::new(&catalog, Access::All).view(&name)?;
         self.save(|pager, root| {
             let description = encode_view(&name, &view);
             btree::insert(pager, root, &id.to_be_bytes(), &description)
@@ -478,8 +608,14 @@ impl Database {
             return Err(Error::Query(format!("\"{name}\" is a table, not a view")));
         };
         let id = view.id;
-        self.save(|pager, root| btree::delete(pager, root, &id.to_be_bytes()))?;
-        Arc::make_mut(&mut self.catalog).views.remove(name);
+        let users = self.users_without(id);
+        self.save(|pager, root| {
+            store_users(pager, root, &users)?;
+            btree::delete(pager, root, &id.to_be_bytes())
+        })?;
+        let catalog = Arc::make_mut(&mut self.catalog);
+        catalog.views.remove(name);
+        catalog.users.extend(users);
         Ok(Output::ViewDropped)
     }
 
@@ -501,7 +637,7 @@ impl Database {
                 column.default = Default::Now;
             }
             Some(DefaultDef::Expr(default)) => {
-                let (value, _) = Binder::new(&Catalog::default()).bind(&default)?;
+                let (value, _) = Binder::new(&Catalog::default(), Access::All).bind(&default)?;
                 let value = value.eval(&[], &mut NoQueries)?;
                 column.default = Default::Value(convert(value, &column)?);
             }
@@ -583,15 +719,129 @@ impl Database {
                 "\"{child}\" has a foreign key that refers to \"{name}\""
             )));
         }
+        let users = self.users_without(table.id);
         self.save(|pager, catalog| {
             for index in &table.indexes {
                 btree::clear(pager, index.root)?;
             }
             btree::clear(pager, table.root)?;
+            store_users(pager, catalog, &users)?;
             btree::delete(pager, catalog, &table.id.to_be_bytes())
         })?;
-        Arc::make_mut(&mut self.catalog).tables.remove(name);
+        let catalog = Arc::make_mut(&mut self.catalog);
+        catalog.tables.remove(name);
+        catalog.users.extend(users);
         Ok(Output::TableDropped)
+    }
+
+    // ---- users ----
+
+    fn create_user(&mut self, name: String, password: &str, superuser: bool) -> Result<Output> {
+        if self.catalog.users.contains_key(&name) {
+            return Err(Error::Query(format!("user \"{name}\" already exists")));
+        }
+        if self.catalog.users.is_empty() && !superuser {
+            return Err(Error::Query(
+                "the first user must be a SUPERUSER, or nobody could manage the others".into(),
+            ));
+        }
+        let user = User {
+            id: self.catalog.next_id(),
+            stamp: u64::from_le_bytes(login::random()?),
+            superuser,
+            password: Verifier::new(password)?,
+            rights: BTreeMap::new(),
+        };
+        self.change_users(vec![(name, Arc::new(user))])?;
+        Ok(Output::UserCreated)
+    }
+
+    fn alter_user(
+        &mut self,
+        name: String,
+        password: Option<&str>,
+        superuser: Option<bool>,
+    ) -> Result<Output> {
+        let mut user = self.catalog.user(&name)?.as_ref().clone();
+        if superuser == Some(false) {
+            self.check_not_last_superuser(&name)?;
+        }
+        user.superuser = superuser.unwrap_or(user.superuser);
+        if let Some(password) = password {
+            user.password = Verifier::new(password)?;
+        }
+        self.change_users(vec![(name, Arc::new(user))])?;
+        Ok(Output::UserAltered)
+    }
+
+    fn drop_user(&mut self, name: &str) -> Result<Output> {
+        let id = self.catalog.user(name)?.id;
+        self.check_not_last_superuser(name)?;
+        self.save(|pager, root| btree::delete(pager, root, &id.to_be_bytes()))?;
+        Arc::make_mut(&mut self.catalog).users.remove(name);
+        Ok(Output::UserDropped)
+    }
+
+    fn check_not_last_superuser(&self, name: &str) -> Result<()> {
+        let mut users = self.catalog.users.iter();
+        if users.any(|(other, user)| user.superuser && other != name) {
+            return Ok(());
+        }
+        Err(Error::Query(format!(
+            "\"{name}\" is the last SUPERUSER; nobody could manage the users any more"
+        )))
+    }
+
+    fn grant(
+        &mut self,
+        takes: bool,
+        rights: Rights,
+        on: &[String],
+        names: &[String],
+    ) -> Result<Output> {
+        let ids = on.iter().map(|name| self.catalog.id_of(name));
+        let ids = ids.collect::<Result<Vec<_>>>()?;
+        let mut users = BTreeMap::new();
+        for name in names {
+            let mut user = self.catalog.user(name)?.as_ref().clone();
+            for id in &ids {
+                let old = user.rights.remove(id).unwrap_or(Rights::NONE);
+                let new = if takes {
+                    old.without(rights)
+                } else {
+                    old.with(rights)
+                };
+                if new != Rights::NONE {
+                    user.rights.insert(*id, new);
+                }
+            }
+            users.insert(name.clone(), Arc::new(user));
+        }
+        self.change_users(users.into_iter().collect())?;
+        Ok(if takes {
+            Output::Revoked
+        } else {
+            Output::Granted
+        })
+    }
+
+    /// The users who have rights on a table or view, without these rights. Its
+    /// number will be used again, so they must go together with it.
+    fn users_without(&self, id: u64) -> Vec<(String, Arc<User>)> {
+        let users = self.catalog.users.iter();
+        let users = users.filter(|(_, user)| user.rights.contains_key(&id));
+        let users = users.map(|(name, user)| {
+            let mut user = user.as_ref().clone();
+            user.rights.remove(&id);
+            (name.clone(), Arc::new(user))
+        });
+        users.collect()
+    }
+
+    fn change_users(&mut self, users: Vec<(String, Arc<User>)>) -> Result<()> {
+        self.save(|pager, root| store_users(pager, root, &users))?;
+        Arc::make_mut(&mut self.catalog).users.extend(users);
+        Ok(())
     }
 
     fn drop_index(&mut self, table_name: &str, i: usize) -> Result<Output> {
@@ -737,6 +987,11 @@ impl Database {
         returning: Option<Vec<SelectItem>>,
     ) -> Result<Output> {
         let table = self.catalog.table(table_name)?.clone();
+        let access = self.access()?;
+        access.check(Right::Insert, table.id, table_name)?;
+        if returning.is_some() {
+            access.check(Right::Select, table.id, table_name)?;
+        }
         let columns = &table.columns;
 
         // targets[i] is the table column that receives the i-th value.
@@ -757,7 +1012,7 @@ impl Database {
                 "expected {expected} values, got {count}"
             )))
         };
-        let mut binder = Binder::new(&self.catalog);
+        let mut binder = Binder::new(&self.catalog, self.access()?);
         let source = match rows {
             NewRows::Values(rows) => {
                 let mut bound = Vec::new();
@@ -843,15 +1098,20 @@ impl Database {
         filter: Option<Expr>,
     ) -> Result<Output> {
         let table = self.catalog.table(table_name)?.clone();
+        let access = self.access()?;
+        access.check(Right::Update, table.id, table_name)?;
         let filter = self.bind_filter(filter, table_name, &table)?;
         reject_duplicates(changes.iter().map(|(name, _)| name.as_str()))?;
-        let mut binder = Binder::new(&self.catalog);
+        let mut binder = Binder::new(&self.catalog, self.access()?);
         binder.use_table(table_name, &table);
         let mut new_values = Vec::new();
         for (name, expr) in &changes {
             let i = column_index(name, &table.columns)?;
             let (expr, data_type) = binder.bind(expr)?;
             check_type(data_type, &table.columns[i])?;
+            if reads_columns(&expr) {
+                access.check(Right::Select, table.id, table_name)?;
+            }
             new_values.push((i, expr));
         }
 
@@ -875,6 +1135,7 @@ impl Database {
 
     fn delete(&mut self, table_name: &str, filter: Option<Expr>) -> Result<Output> {
         let table = self.catalog.table(table_name)?.clone();
+        self.access()?.check(Right::Delete, table.id, table_name)?;
         let filter = self.bind_filter(filter, table_name, &table)?;
         let mut count = 0;
         self.write(|pager, changes| {
@@ -890,14 +1151,28 @@ impl Database {
         let Some(filter) = filter else {
             return Ok(Vec::new());
         };
-        let mut binder = Binder::new(&self.catalog);
+        let mut binder = Binder::new(&self.catalog, self.access()?);
         binder.use_table(name, table);
-        Ok(binder.bind_bool(&filter)?.into_parts())
+        let filter = binder.bind_bool(&filter)?;
+        // How many rows it finds tells what is in them.
+        if reads_columns(&filter) {
+            self.access()?.check(Right::Select, table.id, name)?;
+        }
+        Ok(filter.into_parts())
     }
 
     /// Checks that every page can be read and that the indexes agree with
     /// their tables.
     pub fn check(&mut self) -> Result<()> {
+        for user in self.catalog.users.values() {
+            if user
+                .rights
+                .keys()
+                .any(|id| self.catalog.name_of(*id).is_none())
+            {
+                return Err(Error::Corrupt("a user has rights on nothing".into()));
+            }
+        }
         let pager = &mut self.pager;
         for table in self.catalog.tables.values() {
             check_references(pager, &self.catalog, table)?;
@@ -1079,6 +1354,24 @@ enum RowSource {
 fn store_table(pager: &mut Pager, root: &mut PageId, name: &str, table: &Table) -> Result<()> {
     let description = encode_table(name, table);
     btree::insert(pager, root, &table.id.to_be_bytes(), &description)
+}
+
+fn store_users(pager: &mut Pager, root: &mut PageId, users: &[(String, Arc<User>)]) -> Result<()> {
+    for (name, user) in users {
+        btree::insert(
+            pager,
+            root,
+            &user.id.to_be_bytes(),
+            &encode_user(name, user),
+        )?;
+    }
+    Ok(())
+}
+
+fn reads_columns(expr: &Bound) -> bool {
+    let mut found = false;
+    expr.visit_columns(&mut |_| found = true);
+    found
 }
 
 /// Replaces every row, which so far has `width` columns.

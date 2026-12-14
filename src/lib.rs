@@ -13,6 +13,11 @@
 //!
 //! `engine::Snapshot` is a saved version of the database that other threads can read
 //! while it changes. `server` gives one to every query.
+//!
+//! `server` hears two protocols on one port: `connection` speaks that of PostgreSQL
+//! and `native` our own, whose messages are in `wire`; `client` is the other side of
+//! it. Who may log in is checked by `login` (with `sha256`), and what they may do by
+//! `users`: `engine` asks it before changes, `bind` for each table that is read.
 
 pub mod ast;
 pub mod bind;
@@ -20,6 +25,7 @@ pub mod btree;
 pub mod cache;
 pub mod catalog;
 pub mod changes;
+pub mod client;
 pub mod codec;
 pub mod connection;
 pub mod datetime;
@@ -34,11 +40,17 @@ pub mod functions;
 pub mod group;
 pub mod json;
 pub mod lexer;
+pub mod login;
+pub mod native;
 pub mod pager;
 pub mod parser;
 pub mod plan;
 pub mod query;
 pub mod server;
+pub mod sha256;
+pub mod show;
 pub mod sort;
+pub mod users;
 pub mod value;
 pub mod window;
+pub(crate) mod wire;

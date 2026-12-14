@@ -4,14 +4,15 @@
 use crate::ast::{
     AggregateFunction, ColumnDef, ColumnName, CompareOp, DefaultDef, Edge, Expr, Frame, From,
     IndexKind, Join, KeyDef, MathOp, NewRows, OnDelete, OrderBy, Query, QueryBody, Reference,
-    Select, SelectItem, SetOp, Statement, Suffix, TableChange, TableName, Window, WindowFunction,
-    With,
+    Select, SelectItem, SetOp, Show, Statement, Suffix, TableChange, TableName, Window,
+    WindowFunction, With,
 };
 use crate::datetime::Part;
 use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::functions::Function;
 use crate::lexer::{Token, tokenize};
+use crate::users::Right;
 use crate::value::{DataType, DecimalSize, Value};
 
 /// Deeper nesting is refused, since each level uses call stack.
@@ -129,13 +130,36 @@ impl<'a> Parser<'a> {
                 self.create_index(false)
             } else if self.eat_word("view") {
                 self.create_view()
+            } else if self.eat_word("user") {
+                self.create_user()
             } else {
-                Err(self.unexpected("TABLE, INDEX or VIEW"))
+                Err(self.unexpected("TABLE, INDEX, VIEW or USER"))
             }
         } else if self.eat_word("drop") {
             self.drop()
         } else if self.eat_word("alter") {
-            self.alter_table()
+            if self.eat_word("user") {
+                self.alter_user()
+            } else {
+                self.alter_table()
+            }
+        } else if self.eat_word("grant") {
+            self.grant(false)
+        } else if self.eat_word("revoke") {
+            self.grant(true)
+        } else if self.eat_word("show") {
+            if self.eat_word("tables") {
+                Ok(Statement::Show(Show::Tables))
+            } else if self.eat_word("users") {
+                Ok(Statement::Show(Show::Users))
+            } else {
+                Err(self.unexpected("TABLES or USERS"))
+            }
+        } else if self.eat_word("deallocate") {
+            self.eat_word("prepare");
+            let is_all = self.eat_word("all");
+            let name = if is_all { None } else { Some(self.name()?) };
+            Ok(Statement::Deallocate(name))
         } else if self.eat_word("insert") {
             self.insert()
         } else if self.peek_word(0, "select")
@@ -418,9 +442,86 @@ impl<'a> Parser<'a> {
             let if_exists = self.if_exists()?;
             let name = self.name()?;
             Ok(Statement::DropView { name, if_exists })
+        } else if self.eat_word("user") {
+            let if_exists = self.if_exists()?;
+            let name = self.name()?;
+            Ok(Statement::DropUser { name, if_exists })
         } else {
-            Err(self.unexpected("TABLE, INDEX or VIEW"))
+            Err(self.unexpected("TABLE, INDEX, VIEW or USER"))
         }
+    }
+
+    fn create_user(&mut self) -> Result<Statement> {
+        let if_not_exists = self.if_not_exists()?;
+        let name = self.name()?;
+        let (password, superuser) = self.user_options()?;
+        let password = password.ok_or_else(|| self.unexpected("PASSWORD"))?;
+        Ok(Statement::CreateUser {
+            name,
+            password,
+            superuser: superuser.unwrap_or(false),
+            if_not_exists,
+        })
+    }
+
+    fn alter_user(&mut self) -> Result<Statement> {
+        let name = self.name()?;
+        let (password, superuser) = self.user_options()?;
+        if password.is_none() && superuser.is_none() {
+            return Err(self.unexpected("PASSWORD, SUPERUSER or NOSUPERUSER"));
+        }
+        Ok(Statement::AlterUser {
+            name,
+            password,
+            superuser,
+        })
+    }
+
+    /// Reads `[WITH] [PASSWORD 'x'] [SUPERUSER | NOSUPERUSER]`.
+    fn user_options(&mut self) -> Result<(Option<String>, Option<bool>)> {
+        self.eat_word("with");
+        let (mut password, mut superuser) = (None, None);
+        loop {
+            if password.is_none() && self.eat_word("password") {
+                let Some(Token::String(text)) = self.peek() else {
+                    return Err(self.unexpected("the password in quotes"));
+                };
+                password = Some(text.clone());
+                self.pos += 1;
+            } else if superuser.is_none() && self.eat_word("superuser") {
+                superuser = Some(true);
+            } else if superuser.is_none() && self.eat_word("nosuperuser") {
+                superuser = Some(false);
+            } else {
+                return Ok((password, superuser));
+            }
+        }
+    }
+
+    /// Reads the rest of `GRANT SELECT, INSERT ON t TO u` or
+    /// `REVOKE ALL ON t FROM u`.
+    fn grant(&mut self, takes: bool) -> Result<Statement> {
+        let rights = if self.eat_word("all") {
+            self.eat_word("privileges");
+            Right::ALL.to_vec()
+        } else {
+            self.comma_list(|p| {
+                let right = Right::ALL.into_iter().find(|r| p.eat_word(r.name()));
+                right.ok_or_else(|| p.unexpected("SELECT, INSERT, UPDATE, DELETE or ALL"))
+            })?
+        };
+        self.expect_word("on")?;
+        // TABLE is reserved, so it cannot be the name.
+        self.eat_word("table");
+        let on = self.comma_list(Self::name)?;
+        self.expect_word(if takes { "from" } else { "to" })?;
+        let users = self.comma_list(Self::name)?;
+        Ok(Statement::Grant {
+            takes,
+            rights,
+            on,
+            users,
+        })
     }
 
     fn alter_table(&mut self) -> Result<Statement> {

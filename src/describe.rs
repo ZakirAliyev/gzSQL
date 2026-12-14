@@ -7,6 +7,8 @@ use crate::bind::Binder;
 use crate::catalog::{Catalog, column_index};
 use crate::error::Result;
 use crate::query::Columns;
+use crate::show;
+use crate::users::{Access, Right};
 use crate::value::DataType;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -19,16 +21,21 @@ pub struct Description {
 
 pub fn describe(
     catalog: &Catalog,
+    access: Access,
     statement: &Statement,
     declared: &[Option<DataType>],
 ) -> Result<Description> {
-    let mut binder = Binder::new(catalog);
+    let mut binder = Binder::new(catalog, access);
     binder.parameters = Some(declared.to_vec());
     let columns = match statement {
         Statement::Select(query) => Some(binder.bind_query(query)?.columns.clone()),
         Statement::Explain(query) => {
             binder.bind_query(query)?;
             Some(vec![("plan".into(), Some(DataType::Text))])
+        }
+        Statement::Show(what) => {
+            let columns = show::columns(*what).into_iter();
+            Some(columns.map(|(name, t)| (name, Some(t))).collect())
         }
         Statement::Insert {
             table: name,
@@ -37,6 +44,7 @@ pub fn describe(
             returning,
         } => {
             let table = catalog.table(name)?;
+            access.check(Right::Insert, table.id, name)?;
             let columns = &table.columns;
             let targets: Vec<usize> = match names {
                 None => (0..columns.len()).collect(),
@@ -80,6 +88,7 @@ pub fn describe(
             filter,
         } => {
             let table = catalog.table(name)?;
+            access.check(Right::Update, table.id, name)?;
             binder.use_table(name, table);
             for (column, value) in changes {
                 let i = column_index(column, &table.columns)?;
@@ -91,8 +100,13 @@ pub fn describe(
             }
             None
         }
-        Statement::Delete { table, filter } => {
-            binder.use_table(table, catalog.table(table)?);
+        Statement::Delete {
+            table: name,
+            filter,
+        } => {
+            let table = catalog.table(name)?;
+            access.check(Right::Delete, table.id, name)?;
+            binder.use_table(name, table);
             if let Some(filter) = filter {
                 binder.bind_bool(filter)?;
             }
@@ -105,6 +119,11 @@ pub fn describe(
         | Statement::DropIndex { .. }
         | Statement::DropView { .. }
         | Statement::AlterTable { .. }
+        | Statement::CreateUser { .. }
+        | Statement::AlterUser { .. }
+        | Statement::DropUser { .. }
+        | Statement::Grant { .. }
+        | Statement::Deallocate(_)
         | Statement::Begin
         | Statement::Commit
         | Statement::Rollback => None,

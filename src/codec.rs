@@ -4,6 +4,8 @@ use crate::ast::{Column, Default, IndexKind, OnDelete};
 use crate::catalog::{ForeignKey, Index, StoredView, Table};
 use crate::decimal::Decimal;
 use crate::error::{Error, Result};
+use crate::login::Verifier;
+use crate::users::{Rights, User};
 use crate::value::{DataType, DecimalSize, Value};
 
 /// Longer text is cut in index keys; the query re-checks the full row anyway.
@@ -249,6 +251,29 @@ pub fn decode_row(bytes: &[u8], columns: usize) -> Result<Vec<Value>> {
 
 // ---- table descriptions ----
 
+/// The same numbers stand before the values in `put_value`.
+const TYPES: [DataType; 9] = [
+    DataType::Int,
+    DataType::Float,
+    DataType::Text,
+    DataType::Bool,
+    DataType::Decimal,
+    DataType::Date,
+    DataType::Timestamp,
+    DataType::Blob,
+    DataType::Json,
+];
+
+pub fn type_number(data_type: DataType) -> u8 {
+    let position = TYPES.iter().position(|t| *t == data_type);
+    position.map_or(0, |i| i as u8 + 1) // all are there
+}
+
+pub fn type_of_number(number: u8) -> Result<DataType> {
+    let data_type = TYPES.get(usize::from(number).wrapping_sub(1));
+    data_type.copied().ok_or_else(bad_record)
+}
+
 pub fn encode_table(name: &str, table: &Table) -> Vec<u8> {
     let mut out = Vec::new();
     put_text(&mut out, name);
@@ -257,17 +282,7 @@ pub fn encode_table(name: &str, table: &Table) -> Vec<u8> {
     put_len(&mut out, table.columns.len());
     for column in &table.columns {
         put_text(&mut out, &column.name);
-        out.push(match column.data_type {
-            DataType::Int => 1,
-            DataType::Float => 2,
-            DataType::Text => 3,
-            DataType::Bool => 4,
-            DataType::Decimal => 5,
-            DataType::Date => 6,
-            DataType::Timestamp => 7,
-            DataType::Blob => 8,
-            DataType::Json => 9,
-        });
+        out.push(type_number(column.data_type));
         out.push(u8::from(column.not_null));
     }
     put_len(&mut out, table.indexes.len());
@@ -339,9 +354,56 @@ pub fn encode_view(name: &str, view: &StoredView) -> Vec<u8> {
 pub enum Stored {
     Table(String, Table),
     View(String, StoredView),
+    User(String, User),
+}
+
+/// Like `VIEW_MARK`. Users came with version 0.11.
+const USER_MARK: u32 = u32::MAX - 1;
+
+pub fn encode_user(name: &str, user: &User) -> Vec<u8> {
+    let mut out = USER_MARK.to_le_bytes().to_vec();
+    put_text(&mut out, name);
+    out.extend(user.stamp.to_le_bytes());
+    out.push(u8::from(user.superuser));
+    out.extend(user.password.salt);
+    out.extend(user.password.iterations.to_le_bytes());
+    out.extend(user.password.stored_key);
+    out.extend(user.password.server_key);
+    put_len(&mut out, user.rights.len());
+    for (id, rights) in &user.rights {
+        out.extend(id.to_le_bytes());
+        out.push(rights.0);
+    }
+    out
+}
+
+fn decode_user(id: u64, bytes: &[u8]) -> Result<(String, User)> {
+    let mut r = Reader { rest: bytes };
+    let name = r.text()?;
+    let user = User {
+        id,
+        stamp: u64::from_le_bytes(r.array()?),
+        superuser: r.byte()? != 0,
+        password: Verifier {
+            salt: r.array()?,
+            iterations: r.u32()?,
+            stored_key: r.array()?,
+            server_key: r.array()?,
+        },
+        rights: r
+            .list(|r| Ok((u64::from_le_bytes(r.array()?), Rights(r.byte()?))))?
+            .into_iter()
+            .collect(),
+    };
+    r.finish()?;
+    Ok((name, user))
 }
 
 pub fn decode_stored(id: u64, bytes: &[u8]) -> Result<Stored> {
+    if let Some(rest) = bytes.strip_prefix(&USER_MARK.to_le_bytes()) {
+        let (name, user) = decode_user(id, rest)?;
+        return Ok(Stored::User(name, user));
+    }
     let Some(rest) = bytes.strip_prefix(&VIEW_MARK.to_le_bytes()) else {
         let (name, table) = decode_table(id, bytes)?;
         return Ok(Stored::Table(name, table));
@@ -363,18 +425,7 @@ fn decode_table(id: u64, bytes: &[u8]) -> Result<(String, Table)> {
     let mut columns = r.list(|r| {
         Ok(Column {
             name: r.text()?,
-            data_type: match r.byte()? {
-                1 => DataType::Int,
-                2 => DataType::Float,
-                3 => DataType::Text,
-                4 => DataType::Bool,
-                5 => DataType::Decimal,
-                6 => DataType::Date,
-                7 => DataType::Timestamp,
-                8 => DataType::Blob,
-                9 => DataType::Json,
-                _ => return Err(bad_record()),
-            },
+            data_type: type_of_number(r.byte()?)?,
             size: None,
             not_null: r.byte()? != 0,
             default: Default::Value(Value::Null),
@@ -456,7 +507,7 @@ fn decode_table(id: u64, bytes: &[u8]) -> Result<(String, Table)> {
 
 // ---- helpers ----
 
-fn put_text(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn put_text(out: &mut Vec<u8>, s: &str) {
     put_len(out, s.len());
     out.extend(s.as_bytes());
 }
@@ -471,41 +522,44 @@ fn bad_record() -> Error {
     Error::Corrupt("a record could not be read".into())
 }
 
-struct Reader<'a> {
-    rest: &'a [u8],
+pub(crate) struct Reader<'a> {
+    pub(crate) rest: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let (head, tail) = self.rest.split_at_checked(n).ok_or_else(bad_record)?;
         self.rest = tail;
         Ok(head)
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         let mut out = [0; N];
         out.copy_from_slice(self.take(N)?);
         Ok(out)
     }
 
-    fn byte(&mut self) -> Result<u8> {
+    pub(crate) fn byte(&mut self) -> Result<u8> {
         Ok(self.array::<1>()?[0])
     }
 
-    fn u32(&mut self) -> Result<u32> {
+    pub(crate) fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.array()?))
     }
 
-    fn text(&mut self) -> Result<String> {
+    pub(crate) fn text(&mut self) -> Result<String> {
         let len = self.u32()? as usize;
         String::from_utf8(self.take(len)?.to_vec()).map_err(|_| bad_record())
     }
 
-    fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+    pub(crate) fn list<T>(
+        &mut self,
+        mut item: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
         (0..self.u32()?).map(|_| item(self)).collect()
     }
 
-    fn value(&mut self) -> Result<Value> {
+    pub(crate) fn value(&mut self) -> Result<Value> {
         Ok(match self.byte()? {
             0 => Value::Null,
             1 => Value::Int(i64::from_le_bytes(self.array()?)),
@@ -528,7 +582,7 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn skip_value(&mut self) -> Result<()> {
+    pub(crate) fn skip_value(&mut self) -> Result<()> {
         let len = match self.byte()? {
             0 => 0,
             4 => 1,
@@ -541,7 +595,7 @@ impl<'a> Reader<'a> {
         self.take(len).map(drop)
     }
 
-    fn finish(&self) -> Result<()> {
+    pub(crate) fn finish(&self) -> Result<()> {
         if self.rest.is_empty() {
             Ok(())
         } else {

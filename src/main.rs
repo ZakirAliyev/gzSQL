@@ -5,10 +5,9 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::ops::ControlFlow;
 use std::process::ExitCode;
 
-use gzsql::ast::{Column, Default, IndexKind, OnDelete, Statement};
-use gzsql::catalog::{Index, Table};
-use gzsql::engine::{Database, Output, Receiver};
-use gzsql::error::Result;
+use gzsql::client::{Client, Done};
+use gzsql::engine::{Collected, Database, Output, Receiver};
+use gzsql::error::{Error, Result};
 use gzsql::lexer::split_statements;
 use gzsql::parser::parse;
 use gzsql::server;
@@ -62,7 +61,16 @@ End every SQL statement with ';'. It may span several lines.
   COMMIT;    save everything since BEGIN
   ROLLBACK;  undo everything since BEGIN
 
+  CREATE USER admin PASSWORD 'secret' SUPERUSER;   who uses a server must log
+                                     in once there are users
+  CREATE USER aysel PASSWORD 'secret';
+  ALTER USER aysel PASSWORD 'new';   also SUPERUSER, NOSUPERUSER
+  GRANT SELECT, INSERT ON orders TO aysel;
+  REVOKE ALL ON orders FROM aysel;   rights: SELECT, INSERT, UPDATE, DELETE, ALL
+  DROP USER aysel;
+
   .tables   list the tables with their columns and indexes, and the views
+  .users    list the users and their rights
   .help     show this text
   .exit     quit";
 
@@ -71,8 +79,12 @@ const DEFAULT_PORT: u16 = 5433;
 
 const USAGE: &str = "\
 usage: gzsql [database file]                open it here (default: gzsql.db)
-       gzsql serve <database file> [port]   let PostgreSQL clients on this
-                                            computer connect (default: 5433)";
+       gzsql serve <database file> [port]   let programs on this computer
+                                            connect to it (default: 5433)
+       gzsql connect [[user@]host[:port]]   connect to a server (default: your
+                                            name at 127.0.0.1:5433)
+
+`connect` asks for the password, or takes it from GZSQL_PASSWORD.";
 
 fn main() -> ExitCode {
     let builder = std::thread::Builder::new().stack_size(server::STACK_SIZE);
@@ -95,8 +107,10 @@ fn start() -> ExitCode {
     let (path, result) = match args[..] {
         ["serve", path] => (path, serve(path, DEFAULT_PORT)),
         ["serve", path, text] if let Some(port) = port(text) => (path, serve(path, port)),
-        [] => ("gzsql.db", run("gzsql.db")),
-        [path] if path != "serve" && !path.starts_with('-') => (path, run(path)),
+        ["connect"] => ("connect", connect("")),
+        ["connect", target] => (target, connect(target)),
+        [] => ("gzsql.db", open("gzsql.db")),
+        [path] if path != "serve" && !path.starts_with('-') => (path, open(path)),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -117,21 +131,120 @@ fn serve(path: &str, port: u16) -> Result<bool> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let port = listener.local_addr()?.port();
     println!("gzSQL {} - {path}", env!("CARGO_PKG_VERSION"));
-    println!("Listening on 127.0.0.1:{port}. Connect with: psql -h 127.0.0.1 -p {port}");
-    println!("There is no password: every program on this computer can connect.");
+    println!("Listening on 127.0.0.1:{port}. Connect with one of:");
+    println!("  gzsql connect 127.0.0.1:{port}");
+    println!("  psql -h 127.0.0.1 -p {port}");
+    if db.users().is_empty() {
+        println!("There is no password: every program on this computer can connect.");
+        println!("CREATE USER name PASSWORD '...' SUPERUSER changes that.");
+    }
     println!("Press Ctrl-C to stop. Saved data is safe at any moment.");
     server::serve(db, listener)?;
     Ok(true)
 }
 
+/// Where statements run.
+enum Place {
+    File(Box<Database>),
+    Server(Client),
+}
+
+fn open(path: &str) -> Result<bool> {
+    let db = Database::open(path)?;
+    let title = format!("gzSQL {} - {path}", env!("CARGO_PKG_VERSION"));
+    run(Place::File(Box::new(db)), &title)
+}
+
+/// `target` is `user@host:port`, and each part may be missing.
+fn connect(target: &str) -> Result<bool> {
+    let (user, address) = match target.rsplit_once('@') {
+        Some((user, address)) => (user.to_string(), address),
+        None => {
+            let names = ["USER", "USERNAME"].into_iter();
+            let name = names.filter_map(|name| std::env::var(name).ok()).next();
+            (name.unwrap_or_default(), target)
+        }
+    };
+    let (host, port) = match address.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse().map_err(|_| bad_port(port))?),
+        None => (address, DEFAULT_PORT),
+    };
+    let host = if host.is_empty() { "127.0.0.1" } else { host };
+    let client = Client::connect((host, port), &user, || {
+        std::env::var("GZSQL_PASSWORD").or_else(|_| Ok(ask_password(&user)?))
+    })?;
+    let title = format!("gzSQL {} - {user}@{host}:{port}", client.version());
+    run(Place::Server(client), &title)
+}
+
+fn bad_port(port: &str) -> Error {
+    Error::Query(format!("\"{port}\" is no port number"))
+}
+
+/// Asks at the terminal, even if the statements come from a file.
+#[cfg(unix)]
+fn ask_password(user: &str) -> io::Result<String> {
+    use std::process::Command;
+    let terminal = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| io::Error::other("no terminal to ask for the password; set GZSQL_PASSWORD"))?;
+    // The standard library cannot hide what is typed, but this program can.
+    let stty = |args: &[&str]| {
+        let mut stty = Command::new("stty");
+        let output = stty.args(args).stdin(terminal.try_clone()?).output()?;
+        if output.status.success() {
+            return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
+        }
+        Err(io::Error::other("the terminal cannot hide the password"))
+    };
+    let usual = stty(&["-g"])?;
+    write!(&terminal, "Password for {user}: ")?;
+    // Ctrl-C arrives as a byte, or it would leave the terminal as it is now.
+    stty(&["-echo", "-icanon", "-isig", "min", "1", "time", "0"])?;
+    let password = read_hidden(io::BufReader::new(&terminal));
+    stty(&[&usual])?;
+    writeln!(&terminal)?;
+    let Some(password) = password? else {
+        std::process::exit(130);
+    };
+    Ok(password)
+}
+
+/// Reads a line, key by key. `None` means Ctrl-C.
+#[cfg(unix)]
+fn read_hidden(input: impl BufRead) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    for byte in input.bytes() {
+        match byte? {
+            b'\r' | b'\n' | 4 => break, // Enter or Ctrl-D
+            3 => return Ok(None),
+            21 => line.clear(), // Ctrl-U
+            8 | 127 => {
+                // Backspace takes a whole character, which may be several bytes.
+                while line.pop().is_some_and(|byte| byte & 0xc0 == 0x80) {}
+            }
+            byte => line.push(byte),
+        }
+    }
+    let line = String::from_utf8(line);
+    line.map(Some)
+        .map_err(|_| io::Error::other("the password is not in UTF-8"))
+}
+
+#[cfg(not(unix))]
+fn ask_password(_: &str) -> io::Result<String> {
+    Err(io::Error::other("set GZSQL_PASSWORD to the password"))
+}
+
 /// Returns false if a statement failed while input came from a file or pipe.
-fn run(path: &str) -> Result<bool> {
-    let mut db = Database::open(path)?;
+fn run(mut place: Place, title: &str) -> Result<bool> {
     let mut stdin = io::stdin().lock();
     let mut out = io::stdout().lock();
     let interactive = io::stdin().is_terminal();
     if interactive {
-        writeln!(out, "gzSQL {} - {path}", env!("CARGO_PKG_VERSION"))?;
+        writeln!(out, "{title}")?;
         writeln!(out, "Type .help for help, .exit to quit.")?;
     }
 
@@ -140,7 +253,7 @@ fn run(path: &str) -> Result<bool> {
     loop {
         if interactive {
             let waiting = !buffer.trim().is_empty();
-            let prompt = match (waiting, db.in_transaction()) {
+            let prompt = match (waiting, place.in_transaction()) {
                 (true, _) => "  ...> ",
                 (false, true) => "gzsql*> ",
                 (false, false) => "gzsql> ",
@@ -163,7 +276,8 @@ fn run(path: &str) -> Result<bool> {
                     break;
                 }
                 ".help" => writeln!(out, "{HELP}")?,
-                ".tables" => print_tables(&mut out, &db)?,
+                ".tables" => ok &= print_tables(&mut out, &mut place)?,
+                ".users" => ok &= run_statement(&mut out, &mut place, "SHOW USERS")?,
                 other => {
                     ok = false;
                     eprintln!("unknown command {other}; try .help");
@@ -175,149 +289,188 @@ fn run(path: &str) -> Result<bool> {
         buffer.push_str(&line);
         let (statements, rest) = split_statements(&buffer);
         for sql in statements {
-            ok &= run_statement(&mut out, &mut db, sql)?;
+            ok &= run_statement(&mut out, &mut place, sql)?;
         }
         buffer = rest.to_string();
     }
 
     // The last statement of a file may lack its ';'.
     if !interactive {
-        ok &= run_statement(&mut out, &mut db, &buffer)?;
+        ok &= run_statement(&mut out, &mut place, &buffer)?;
     }
-    if db.in_transaction() {
+    if place.in_transaction() {
         ok = false;
         eprintln!("there was no COMMIT, so the open transaction was undone");
     }
     Ok(ok || interactive)
 }
 
-fn run_statement(out: &mut impl Write, db: &mut Database, sql: &str) -> Result<bool> {
-    let output = match parse(sql) {
-        Ok(None) => Ok(Output::Nothing),
-        Ok(Some(statement @ (Statement::Select(_) | Statement::Explain(_)))) => {
-            let mut printer = Printer::new(out);
-            let result = db.query(&statement, &mut printer);
-            printer.finish(result.is_ok())?;
-            result.map(|()| Output::Nothing)
+impl Place {
+    fn in_transaction(&self) -> bool {
+        match self {
+            Place::File(db) => db.in_transaction(),
+            Place::Server(client) => client.in_transaction(),
         }
-        Ok(Some(statement)) => db.run(statement),
-        Err(e) => Err(e),
-    };
-    match output {
-        Ok(Output::Nothing) => {}
-        Ok(Output::TableCreated) => writeln!(out, "Table created.")?,
-        Ok(Output::IndexCreated) => writeln!(out, "Index created.")?,
-        Ok(Output::ViewCreated) => writeln!(out, "View created.")?,
-        Ok(Output::TableDropped) => writeln!(out, "Table dropped.")?,
-        Ok(Output::IndexDropped) => writeln!(out, "Index dropped.")?,
-        Ok(Output::ViewDropped) => writeln!(out, "View dropped.")?,
-        Ok(Output::TableAltered) => writeln!(out, "Table changed.")?,
-        Ok(Output::Skipped(_)) => writeln!(out, "Nothing to do.")?,
-        Ok(Output::Inserted(n)) => writeln!(out, "{} inserted.", count_rows(n))?,
-        Ok(Output::Updated(n)) => writeln!(out, "{} updated.", count_rows(n))?,
-        Ok(Output::Deleted(n)) => writeln!(out, "{} deleted.", count_rows(n))?,
-        Ok(Output::Begun) => writeln!(out, "Transaction started.")?,
-        Ok(Output::Committed) => writeln!(out, "Transaction saved.")?,
-        Ok(Output::RolledBack) => writeln!(out, "Transaction undone.")?,
-        Ok(Output::Rows { columns, rows }) => {
-            let mut printer = Printer::new(out);
-            printer.names = columns;
-            let _ = rows.into_iter().try_for_each(|row| printer.row(row));
-            printer.finish(true)?;
+    }
+
+    fn run(&mut self, sql: &str, receiver: &mut dyn Receiver) -> Result<Done> {
+        let db = match self {
+            Place::File(db) => db,
+            Place::Server(client) => return interrupt::watch(client, sql, receiver),
+        };
+        let Some(statement) = parse(sql)? else {
+            return Ok(Done {
+                what: String::new(),
+                rows: None,
+            });
+        };
+        let output = if statement.is_query() {
+            db.query(&statement, receiver)?;
+            return Ok(Done {
+                what: "SELECT".into(),
+                rows: None,
+            });
+        } else {
+            db.run(statement)?
+        };
+        let (what, count) = output.summary();
+        if let Output::Rows { columns, rows } = output {
+            // Nobody looks at the types.
+            let columns = columns.into_iter().map(|name| (name, DataType::Text));
+            let _ = receiver.columns(columns.collect());
+            let _ = rows.into_iter().try_for_each(|row| receiver.row(row));
         }
+        Ok(Done {
+            what: what.into(),
+            rows: count,
+        })
+    }
+}
+
+/// Lets Ctrl-C stop a statement on the server instead of this program.
+mod interrupt {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::thread;
+    use std::time::Duration;
+
+    use gzsql::client::{Client, Done};
+    use gzsql::engine::Receiver;
+    use gzsql::error::Result;
+
+    static PRESSED: AtomicBool = AtomicBool::new(false);
+
+    pub fn watch(client: &mut Client, sql: &str, receiver: &mut dyn Receiver) -> Result<Done> {
+        let canceller = client.canceller();
+        let (done, is_done) = channel::<()>();
+        PRESSED.store(false, Ordering::Relaxed);
+        listen(true);
+        let result = thread::scope(|scope| {
+            scope.spawn(move || {
+                // Ends when `done` is dropped.
+                let pause = Duration::from_millis(50);
+                let mut times = 0;
+                while is_done.recv_timeout(pause) == Err(RecvTimeoutError::Timeout) {
+                    if PRESSED.swap(false, Ordering::Relaxed) {
+                        times += 1;
+                        if times > 1 {
+                            // The server does not answer any more.
+                            std::process::exit(130);
+                        }
+                        let _ = canceller.cancel();
+                    }
+                }
+            });
+            let result = client.query(sql, &[], receiver);
+            drop(done);
+            result
+        });
+        listen(false);
+        result
+    }
+
+    /// Between statements Ctrl-C ends the program, as usual.
+    #[cfg(unix)]
+    fn listen(is_on: bool) {
+        // The standard library has no signals, but the system's library, which
+        // it uses itself, does. The number is the same on all systems.
+        unsafe extern "C" {
+            fn signal(number: i32, handler: usize) -> usize;
+        }
+        extern "C" fn note(_: i32) {
+            PRESSED.store(true, Ordering::Relaxed);
+        }
+        const CTRL_C: i32 = 2;
+        const AS_USUAL: usize = 0;
+        let handler = if is_on {
+            note as extern "C" fn(i32) as usize
+        } else {
+            AS_USUAL
+        };
+        // SAFETY: this is how C declares the function, and the handler only
+        // sets a flag, which is allowed at any moment.
+        unsafe {
+            signal(CTRL_C, handler);
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn listen(_: bool) {}
+}
+
+/// Returns false if the statement failed. An error means that no other can run.
+fn run_statement(out: &mut impl Write, place: &mut Place, sql: &str) -> Result<bool> {
+    let mut printer = Printer::new(out);
+    let result = place.run(sql, &mut printer);
+    printer.finish(result.is_ok())?;
+    let done = match result {
+        Ok(done) => done,
+        Err(e) if matches!(place, Place::Server(client) if client.is_lost()) => return Err(e),
         Err(e) => {
             eprintln!("{e}");
             return Ok(false);
         }
-    }
+    };
+    let rows = || count_rows(done.rows.unwrap_or(0));
+    let text = match done.what.as_str() {
+        "CREATE TABLE" => "Table created.",
+        "CREATE INDEX" => "Index created.",
+        "CREATE VIEW" => "View created.",
+        "CREATE USER" => "User created.",
+        "DROP TABLE" => "Table dropped.",
+        "DROP INDEX" => "Index dropped.",
+        "DROP VIEW" => "View dropped.",
+        "DROP USER" => "User dropped.",
+        "ALTER TABLE" => "Table changed.",
+        "ALTER USER" => "User changed.",
+        "GRANT" => "Rights given.",
+        "REVOKE" => "Rights taken.",
+        "BEGIN" => "Transaction started.",
+        "COMMIT" => "Transaction saved.",
+        "ROLLBACK" => "Transaction undone.",
+        "SKIPPED" => "Nothing to do.",
+        "INSERT" => &format!("{} inserted.", rows()),
+        "UPDATE" => &format!("{} updated.", rows()),
+        "DELETE" => &format!("{} deleted.", rows()),
+        _ => return Ok(true), // the rows are the answer
+    };
+    writeln!(out, "{text}")?;
     Ok(true)
 }
 
-fn print_tables(out: &mut impl Write, db: &Database) -> io::Result<()> {
-    if db.tables().is_empty() && db.views().is_empty() {
+fn print_tables(out: &mut impl Write, place: &mut Place) -> Result<bool> {
+    let mut found = Collected::default();
+    if let Err(e) = place.run("SHOW TABLES", &mut found) {
+        eprintln!("{e}");
+        return Ok(false);
+    }
+    if found.rows.is_empty() {
         writeln!(out, "No tables yet.")?;
     }
-    for (name, table) in db.tables() {
-        let columns: Vec<String> = table
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, column)| {
-                let is_primary = |x: &Index| x.columns == [i] && x.kind == IndexKind::Primary;
-                let mut text = describe_column(column, table.indexes.iter().any(is_primary));
-                text.push_str(&describe_references(db, table, i));
-                text
-            })
-            .collect();
-        writeln!(out, "{name} ({})", columns.join(", "))?;
-        for index in &table.indexes {
-            let columns = index
-                .columns
-                .iter()
-                .map(|i| table.columns[*i].name.as_str());
-            let columns: Vec<&str> = columns.collect();
-            let kind = match index.kind {
-                IndexKind::Plain => "",
-                IndexKind::Unique => "unique ",
-                IndexKind::Primary if columns.len() > 1 => "primary key ",
-                IndexKind::Primary => "unique ",
-            };
-            writeln!(out, "  {kind}index {} ({})", index.name, columns.join(", "))?;
-        }
+    for line in found.rows.iter().flatten() {
+        writeln!(out, "{line}")?;
     }
-    for (name, view) in db.views() {
-        let columns = view.columns.as_ref();
-        let columns = columns.map_or(String::new(), |c| format!(" ({})", c.join(", ")));
-        writeln!(out, "view {name}{columns} AS {}", view.sql)?;
-    }
-    Ok(())
-}
-
-fn describe_references(db: &Database, table: &Table, column: usize) -> String {
-    let mut text = String::new();
-    for key in table.foreign_keys.iter().filter(|key| key.column == column) {
-        if let Some((name, parent)) = db.table_by_id(key.parent) {
-            let column = &parent.columns[key.parent_column].name;
-            text.push_str(&format!(" REFERENCES {name} ({column})"));
-        }
-        text.push_str(match key.on_delete {
-            OnDelete::Refuse => "",
-            OnDelete::Cascade => " ON DELETE CASCADE",
-            OnDelete::SetNull => " ON DELETE SET NULL",
-        });
-    }
-    text
-}
-
-fn describe_column(column: &Column, is_primary: bool) -> String {
-    let mut text = column.name.clone();
-    if column.serial {
-        text.push_str(" SERIAL");
-    } else {
-        text.push_str(&format!(" {}", column.data_type));
-        if let Some(size) = column.size {
-            text.push_str(&format!("({}, {})", size.precision, size.scale));
-        }
-    }
-    if is_primary {
-        text.push_str(" PRIMARY KEY");
-    } else if column.not_null && !column.serial {
-        text.push_str(" NOT NULL");
-    }
-    match &column.default {
-        Default::Now => text.push_str(" DEFAULT NOW()"),
-        Default::Value(Value::Null) => {}
-        Default::Value(value) => {
-            let number = |t: DataType| t.is_number() || t == DataType::Bool;
-            let shown = if value.data_type().is_some_and(number) {
-                value.to_string()
-            } else {
-                format!("'{}'", value.to_string().replace('\'', "''"))
-            };
-            text.push_str(&format!(" DEFAULT {shown}"));
-        }
-    }
-    text
+    Ok(true)
 }
 
 /// Prints rows as a table while they come.
@@ -329,6 +482,8 @@ struct Printer<'a, W: Write> {
     /// Known once these rows are printed.
     widths: Option<Vec<usize>>,
     count: usize,
+    /// Whether there is anything to print, even if there are no rows.
+    has_columns: bool,
     result: io::Result<()>,
 }
 
@@ -343,6 +498,7 @@ impl<'a, W: Write> Printer<'a, W> {
             waiting: Vec::new(),
             widths: None,
             count: 0,
+            has_columns: false,
             result: Ok(()),
         }
     }
@@ -380,6 +536,9 @@ impl<'a, W: Write> Printer<'a, W> {
     fn finish(mut self, is_complete: bool) -> io::Result<()> {
         self.result?;
         self.result = Ok(());
+        if !self.has_columns {
+            return Ok(());
+        }
         if is_complete && self.widths.is_none() {
             self.print_waiting()?;
         }
@@ -392,6 +551,7 @@ impl<'a, W: Write> Printer<'a, W> {
 
 impl<W: Write> Receiver for Printer<'_, W> {
     fn columns(&mut self, columns: Vec<(String, DataType)>) -> ControlFlow<()> {
+        self.has_columns = true;
         self.names = columns.into_iter().map(|(name, _)| name).collect();
         ControlFlow::Continue(())
     }

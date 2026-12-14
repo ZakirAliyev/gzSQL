@@ -12,8 +12,9 @@
 A small SQL database written from scratch in Rust, with no dependencies.
 
 It has its own SQL parser, B+Tree storage, crash-safe transactions, a query
-planner, and a server that PostgreSQL clients can connect to. It is made for
-learning how databases work: do not trust it with data you cannot lose.
+planner, users with passwords and rights, and a server that its own client and
+those of PostgreSQL can connect to. It is made for learning how databases work: do
+not trust it with data you cannot lose.
 
 ## Run
 
@@ -25,8 +26,9 @@ cargo run -- my.db < f.sql
 cargo test
 cargo bench --bench speed  # how long everyday work takes; `-- sort` runs a part
 
-cargo run --release -- serve my.db        # for PostgreSQL clients, port 5433
-psql -h 127.0.0.1 -p 5433
+cargo run --release -- serve my.db        # a server on port 5433
+cargo run --release -- connect            # its client, in another terminal
+psql -h 127.0.0.1 -p 5433                 # works too
 ```
 
 ## What works
@@ -47,6 +49,8 @@ psql -h 127.0.0.1 -p 5433
   the rows of a query.
 - `UPDATE t SET col = value, ... [WHERE ...]` and `DELETE FROM t [WHERE ...]`
 - `BEGIN`, `COMMIT`, `ROLLBACK`
+- `CREATE USER`, `ALTER USER`, `DROP USER`, `GRANT`, `REVOKE`, see users below
+- `SHOW TABLES`, `SHOW USERS`
 - Queries:
 
   ```sql
@@ -139,6 +143,35 @@ FROM days;
 `ORDER BY` but without `ROWS`, a window goes from the first row to the last one
 that is equal to the current row.
 
+### Users and rights
+
+```sql
+CREATE USER admin PASSWORD '...' SUPERUSER;   -- the first one must be a SUPERUSER
+CREATE USER aysel PASSWORD '...';
+GRANT SELECT, INSERT ON orders, users TO aysel;
+REVOKE INSERT ON orders FROM aysel;
+ALTER USER aysel PASSWORD '...';              -- also SUPERUSER, NOSUPERUSER
+DROP USER aysel;
+```
+
+- As long as there are no users, the server lets everybody in, with all rights.
+  From the first `CREATE USER` on, everybody must log in.
+- A `SUPERUSER` may do everything. Others may do with the rows of a table what
+  they have been granted: `SELECT`, `INSERT`, `UPDATE`, `DELETE` or `ALL`. Tables,
+  indexes, views and users are made, changed and dropped only by a `SUPERUSER`;
+  but everybody may change their own password.
+- `UPDATE` and `DELETE` also need `SELECT` if they read columns, as in `WHERE`,
+  and so does `RETURNING`.
+- To show a part of a table, make a view of it and grant `SELECT` on the view.
+  Whoever may read the view needs no right on its tables.
+- `ON DELETE CASCADE` and `SET NULL` do their work whatever the rights are.
+- Rights count at once, also for connections that are open already.
+- `SHOW TABLES` and `SHOW USERS` show others only what concerns them.
+- `gzsql my.db` asks for no password: whoever can read the file can read the data,
+  as it is not encrypted. New files can be opened only by the account that made
+  them (not on Windows). This is also the way back in after a forgotten password.
+- Passwords are not stored, only what is needed to check them (SCRAM-SHA-256).
+
 ### Types
 
 | Type | Holds |
@@ -178,7 +211,8 @@ end gets at least 16 digits. Casts round half away from zero: 2.5 becomes 3.
 text → `lexer` → `parser` → `engine` → `btree` → `pager` → `disk`
 
 `server` runs the changes of all clients on one thread and each query on the
-thread of its client; `connection` speaks the protocol with each of them.
+thread of its client; `connection` (PostgreSQL's protocol) and `native` (our own)
+speak with each of them.
 
 A query goes from `engine` through `bind` (finds what the names stand for and
 checks types) to `query`, which uses `plan` (chooses how to read the tables),
@@ -221,15 +255,28 @@ checks types) to `query`, which uses `plan` (chooses how to read the tables),
 
 ## Server
 
-`gzsql serve` speaks the PostgreSQL protocol. Tried with `psql` 16 and 18, `pg`
-(Node), `psycopg` 3 and `asyncpg` (Python).
+```sh
+gzsql serve my.db 5433
+gzsql connect admin@127.0.0.1:5433        # or psql -h 127.0.0.1 -p 5433 -U admin
+```
 
-- **No passwords and no encryption.** The server only accepts connections from
-  this computer, but every program on it can connect. Use `127.0.0.1` as the
-  host; `localhost` may lead to another address.
+`gzsql serve` speaks two protocols on the same port: its own, and that of
+PostgreSQL. The second was tried with `psql` 16 and 18, `psycopg` 3 and `asyncpg`
+(Python), and up to version 0.10, without passwords, with `pg` (Node).
+
+- `gzsql connect` asks for the password, or takes it from the variable
+  `GZSQL_PASSWORD`. Ctrl-C cancels the running statement.
+- Rust programs can use [`gzsql::client`](src/client.rs). For other languages,
+  [docs/PROTOCOL.md](docs/PROTOCOL.md) describes the protocol.
+- **No encryption.** So the server only accepts connections from this computer. Use
+  `127.0.0.1` as the host; `localhost` may lead to another address. From another
+  computer, go through SSH, which encrypts everything:
+  `ssh -L 5433:127.0.0.1:5433 you@server`, then connect to `127.0.0.1` there.
+- A password is never sent when logging in, but `CREATE USER` and `ALTER USER`
+  contain it as text, and `psql` writes it to its history.
 - Queries of different connections run at the same time, and neither wait for
   changes nor hold them up. Rows are sent while they are found. A query can be
-  cancelled (Ctrl-C in `psql`).
+  cancelled.
 - Changes run one at a time, and so do the queries inside a transaction. One
   transaction is open at a time. Meanwhile other connections read the data
   as of the last commit, and their writes (and `BEGIN`) wait up to 10 seconds.
@@ -239,11 +286,18 @@ checks types) to `query`, which uses `plan` (chooses how to read the tables),
 - INT is sent as `bigint`, which some libraries return as text (`pg` in Node).
 - All types are sent under the numbers of their PostgreSQL relatives, so
   libraries turn them into their own dates, decimals and documents.
+- `DEALLOCATE` forgets a prepared statement of a PostgreSQL client.
 - There are no system tables (`pg_catalog`), so `\d` in `psql`, graphical
   clients and ORMs that need them (such as SQLAlchemy) do not work.
 
 ## Limits
 
+- Any user who may connect can begin a transaction, which holds up the changes of
+  all others until it ends.
+- Rights are for whole tables and views, not for columns. There are no groups of
+  users.
+- Passwords are compared byte by byte. Some PostgreSQL clients rewrite rare
+  characters in a password first, and then it does not fit.
 - An index is read in order only if all its columns go in one direction:
   `ORDER BY a, b DESC` reads `a` in order and sorts the rest.
 - Each query runs on one thread.

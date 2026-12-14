@@ -7,7 +7,7 @@
 //! pass parameters, a series: Parse, Bind, Describe, Execute, Sync.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::TcpStream;
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -19,24 +19,38 @@ use crate::describe::Description;
 use crate::engine::{Collected, Output, Receiver};
 use crate::error::{Error, Result};
 use crate::lexer::split_statements;
+use crate::login::{self, Verifier, from_base64, to_base64};
+use crate::native;
 use crate::parser::{parse, parse_with};
-use crate::server::{Finished, Link};
+use crate::server::{Finished, Link, Login};
 use crate::value::{DataType, Value};
+use crate::wire::{self, MAX_MESSAGE, MAX_STARTUP, bad_message, message, read_content, send};
 
 const PROTOCOL_3: u32 = 3 << 16;
 const CANCEL: u32 = 80_877_102;
 const SSL: u32 = 80_877_103;
 const GSS: u32 = 80_877_104;
 
-/// Limits on what a client can make the server keep in memory.
-const MAX_STARTUP: usize = 10_000;
-const MAX_MESSAGE: usize = 256 << 20;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub fn run(stream: TcpStream, link: &Link) {
+pub fn run(stream: TcpStream, link: Link) {
     // An error here means that the client is gone or does not speak the
     // protocol. Either way there is nobody to tell.
-    let _ = Connection::start(stream, link).and_then(|c| c.map_or(Ok(()), |mut c| c.serve()));
+    let _ = serve(stream, link);
+}
+
+fn serve(stream: TcpStream, link: Link) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(STARTUP_TIMEOUT))?;
+    let mut input = BufReader::new(stream.try_clone()?);
+    let output = BufWriter::new(stream);
+    if input.fill_buf()?.first() == wire::HELLO.first() {
+        return native::run(input, output, link);
+    }
+    match Connection::start(input, output, link)? {
+        Some(mut connection) => connection.serve(),
+        None => Ok(()),
+    }
 }
 
 /// Tells a client that there are too many connections.
@@ -47,8 +61,8 @@ pub fn refuse(mut stream: TcpStream) {
     let _ = stream.write_all(&out);
 }
 
-struct Connection<'a> {
-    link: &'a Link,
+struct Connection {
+    link: Link,
     input: BufReader<TcpStream>,
     output: BufWriter<TcpStream>,
     in_transaction: bool,
@@ -77,15 +91,14 @@ struct Portal {
     tag: String,
 }
 
-impl<'a> Connection<'a> {
+impl Connection {
     /// Greets the client. `None` if it only came to cancel a statement.
-    fn start(stream: TcpStream, link: &'a Link) -> io::Result<Option<Connection<'a>>> {
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(STARTUP_TIMEOUT))?;
-        let mut input = BufReader::new(stream.try_clone()?);
-        let mut output = BufWriter::new(stream.try_clone()?);
-
-        let version = loop {
+    fn start(
+        mut input: BufReader<TcpStream>,
+        mut output: BufWriter<TcpStream>,
+        mut link: Link,
+    ) -> io::Result<Option<Connection>> {
+        let (version, user) = loop {
             let content = read_content(&mut input, MAX_STARTUP)?;
             let mut content = Reader { rest: &content };
             match content.u32()? {
@@ -98,13 +111,10 @@ impl<'a> Connection<'a> {
                     link.cancel(content.u32()?, content.u32()?);
                     return Ok(None);
                 }
-                // The rest names the user and the database. There is only one
-                // database, and no passwords.
-                version if version >> 16 == 3 => break version,
+                version if version >> 16 == 3 => break (version, startup_user(&mut content)?),
                 _ => return Err(bad_message()),
             }
         };
-        stream.set_read_timeout(None)?;
 
         let mut out = Vec::new();
         if version > PROTOCOL_3 {
@@ -114,7 +124,20 @@ impl<'a> Connection<'a> {
                 m.extend(0_u32.to_be_bytes());
             });
         }
-        message(&mut out, b'R', |m| m.extend(0_u32.to_be_bytes())); // welcome
+        output.write_all(&out)?;
+        if let Some(login) = link.begin_login(&user)
+            && let Err(e) = log_in(&mut input, &mut output, &mut link, login)?
+        {
+            let mut out = Vec::new();
+            error_message(&mut out, "FATAL", e.code(), &e.message());
+            output.write_all(&out)?;
+            output.flush()?;
+            return Ok(None);
+        }
+        input.get_ref().set_read_timeout(None)?;
+
+        let mut out = Vec::new();
+        message(&mut out, b'R', |m| m.extend(WELCOME.to_be_bytes()));
         for (name, value) in [
             ("server_version", "16.0"), // libraries only look at the number
             ("server_encoding", "UTF8"),
@@ -239,7 +262,7 @@ impl<'a> Connection<'a> {
 
     fn run_and_send(&mut self, statement: Statement) -> Done {
         let rows_tag = rows_tag(&statement);
-        if is_query(&statement) && !self.in_transaction {
+        if statement.is_query() && !self.in_transaction {
             let snapshot = self.link.snapshot();
             let mut sender = Sender::new(&mut self.output, None);
             let result = self.link.query(&snapshot, &statement, &mut sender);
@@ -260,6 +283,14 @@ impl<'a> Connection<'a> {
     }
 
     fn run(&mut self, statement: Statement) -> Result<(Output, Columns)> {
+        if let Statement::Deallocate(name) = &statement {
+            match name {
+                None => self.statements.clear(),
+                Some(name) if self.statements.remove(name).is_some() => {}
+                Some(name) => return Err(not_found("prepared statement", name)),
+            }
+            return Ok((Output::Deallocated, None));
+        }
         let Finished {
             result,
             columns,
@@ -282,11 +313,7 @@ impl<'a> Connection<'a> {
         let description = match parse_with(&sql, None)? {
             Some(statement) => {
                 let types = declared.iter().map(|id| type_of_id(*id)).collect();
-                if self.in_transaction {
-                    self.link.describe(statement, types)?
-                } else {
-                    self.link.snapshot().describe(&statement, &types)?
-                }
+                self.link.describe(self.in_transaction, statement, types)?
             }
             None => Description {
                 parameters: Vec::new(),
@@ -397,7 +424,7 @@ impl<'a> Connection<'a> {
         }
         if let Some(statement) = portal.statement.take() {
             let rows_tag = rows_tag(&statement);
-            let output = if is_query(&statement) && !self.in_transaction {
+            let output = if statement.is_query() && !self.in_transaction {
                 let snapshot = self.link.snapshot();
                 if max_rows == 0 {
                     let expected = (portal.columns.as_deref(), &portal.binary[..]);
@@ -471,29 +498,105 @@ impl<'a> Connection<'a> {
     }
 
     fn error(&mut self, error: &Error) -> io::Result<()> {
-        let code = match error {
-            Error::Syntax(_) => "42601",
-            Error::Query(_) => "42000",
-            Error::NotUnique(_) => "23505",
-            Error::IsNull(_) => "23502",
-            Error::ForeignKey(_) => "23503",
-            Error::Corrupt(_) => "XX001",
-            Error::Io(_) => "58030",
-            Error::Busy => "55P03",
-            Error::Cancelled => "57014",
+        let text = match error {
+            Error::Syntax(_) | Error::Corrupt(_) | Error::Io(_) => error.to_string(),
+            // Clients add "ERROR:" themselves.
+            _ => error.message(),
         };
         let mut out = Vec::new();
-        let text = match error {
-            // Clients add "ERROR:" themselves.
-            Error::Query(text)
-            | Error::NotUnique(text)
-            | Error::IsNull(text)
-            | Error::ForeignKey(text) => text.clone(),
-            other => other.to_string(),
-        };
-        error_message(&mut out, "ERROR", code, &text);
+        error_message(&mut out, "ERROR", error.code(), &text);
         self.output.write_all(&out)
     }
+}
+
+// ---- login ----
+
+/// What the number in an 'R' message means.
+const WELCOME: u32 = 0;
+const SASL: u32 = 10;
+const SASL_CONTINUE: u32 = 11;
+const SASL_FINAL: u32 = 12;
+/// The only way to log in. Libraries know it since PostgreSQL 10.
+const SCRAM: &str = "SCRAM-SHA-256";
+
+/// The first message has names with values, up to an empty name. There is only
+/// one database, so only the user matters.
+fn startup_user(content: &mut Reader) -> io::Result<String> {
+    let mut user = String::new();
+    loop {
+        match content.text()? {
+            "" => return Ok(user),
+            "user" => user = content.text()?.to_string(),
+            _ => drop(content.text()?),
+        }
+    }
+}
+
+/// Checks the password as in RFC 7677. The messages are texts such as
+/// `r=nonce,s=salt,i=50000`.
+fn log_in(
+    input: &mut BufReader<TcpStream>,
+    output: &mut BufWriter<TcpStream>,
+    link: &mut Link,
+    login: Login,
+) -> io::Result<Result<()>> {
+    let mut ask = |number: u32, text: &[u8]| {
+        wire::send(output, b'R', |m| {
+            m.extend(number.to_be_bytes());
+            m.extend(text);
+        })?;
+        output.flush()
+    };
+    ask(SASL, format!("{SCRAM}\0\0").as_bytes())?;
+    let content = sasl_answer(input)?;
+    let mut content = Reader { rest: &content };
+    if content.text()? != SCRAM {
+        return Err(bad_message());
+    }
+    let length = content.u32()? as usize;
+    let first = as_text(content.take(length)?)?;
+    // It begins with `n,,`: no channel binding, which needs encryption. Or with
+    // `y,,`: the client could do it but thinks that the server cannot.
+    let (header, first) = first.split_at_checked(3).ok_or_else(bad_message)?;
+    if !matches!(header, "n,," | "y,,") {
+        return Err(bad_message());
+    }
+    let nonce = first.split(',').find_map(|part| part.strip_prefix("r="));
+    let nonce = nonce.ok_or_else(bad_message)?;
+    let nonce = format!("{nonce}{}", to_base64(&login::random::<18>()?));
+    let Verifier {
+        salt, iterations, ..
+    } = &login.verifier;
+    let challenge = format!("r={nonce},s={},i={iterations}", to_base64(salt));
+    ask(SASL_CONTINUE, challenge.as_bytes())?;
+
+    let content = sasl_answer(input)?;
+    let (last, proof) = as_text(&content)?
+        .rsplit_once(",p=")
+        .ok_or_else(bad_message)?;
+    if last != format!("c={},r={nonce}", to_base64(header.as_bytes())) {
+        return Err(bad_message());
+    }
+    let proof = from_base64(proof).ok_or_else(bad_message)?;
+    let conversation = format!("{first},{challenge},{last}");
+    match link.finish_login(login, conversation.as_bytes(), &proof) {
+        Ok(answer) => {
+            ask(SASL_FINAL, format!("v={}", to_base64(&answer)).as_bytes())?;
+            Ok(Ok(()))
+        }
+        Err(e) => Ok(Err(e)),
+    }
+}
+
+fn sasl_answer(input: &mut BufReader<TcpStream>) -> io::Result<Vec<u8>> {
+    match wire::receive(input, MAX_STARTUP)? {
+        Some((b'p', content)) => Ok(content),
+        _ => Err(bad_message()),
+    }
+}
+
+fn as_text(bytes: &[u8]) -> io::Result<&str> {
+    std::str::from_utf8(bytes).map_err(|_| bad_message())
 }
 
 /// The columns that a client was told about, and which of them it wants in
@@ -591,10 +694,6 @@ fn table_changed() -> Error {
     Error::Query("the table changed since the statement was prepared; prepare it again".into())
 }
 
-fn is_query(statement: &Statement) -> bool {
-    matches!(statement, Statement::Select(_) | Statement::Explain(_))
-}
-
 type Columns = Option<Vec<(String, DataType)>>;
 type Done = std::result::Result<(), Failure>;
 
@@ -644,34 +743,24 @@ fn rows_tag(statement: &Statement) -> &'static str {
     match statement {
         Statement::Insert { .. } => "INSERT 0", // the 0 is historical
         Statement::Explain(_) => "EXPLAIN",
+        Statement::Show(_) => "SHOW",
         _ => "SELECT",
     }
 }
 
 /// What the client shows after a statement, such as "INSERT 0 5".
 fn tag(output: &Output, rows_tag: &str) -> String {
-    match output {
-        Output::Nothing => String::new(),
-        Output::TableCreated => "CREATE TABLE".into(),
-        Output::IndexCreated => "CREATE INDEX".into(),
-        Output::ViewCreated => "CREATE VIEW".into(),
-        Output::TableDropped => "DROP TABLE".into(),
-        Output::IndexDropped => "DROP INDEX".into(),
-        Output::ViewDropped => "DROP VIEW".into(),
-        Output::TableAltered => "ALTER TABLE".into(),
-        Output::Skipped(tag) => (*tag).into(),
-        Output::Inserted(n) => format!("INSERT 0 {n}"),
-        Output::Updated(n) => format!("UPDATE {n}"),
-        Output::Deleted(n) => format!("DELETE {n}"),
-        Output::Begun => "BEGIN".into(),
-        Output::Committed => "COMMIT".into(),
-        Output::RolledBack => "ROLLBACK".into(),
-        Output::Rows { rows, .. } => query_tag(rows_tag, rows.len()),
+    match output.summary() {
+        _ if let Output::Skipped(what) = output => (*what).into(),
+        _ if let Output::Rows { rows, .. } = output => query_tag(rows_tag, rows.len()),
+        ("INSERT", Some(n)) => format!("INSERT 0 {n}"),
+        (what, Some(n)) => format!("{what} {n}"),
+        (what, None) => what.into(),
     }
 }
 
 fn query_tag(rows_tag: &str, count: usize) -> String {
-    if rows_tag == "EXPLAIN" {
+    if matches!(rows_tag, "EXPLAIN" | "SHOW") {
         rows_tag.into()
     } else {
         format!("{rows_tag} {count}")
@@ -829,12 +918,6 @@ fn finite(n: f64) -> Option<Value> {
 
 // ---- messages ----
 
-fn send(out: &mut impl Write, kind: u8, content: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
-    let mut bytes = Vec::new();
-    message(&mut bytes, kind, content);
-    out.write_all(&bytes)
-}
-
 fn send_columns(out: &mut impl Write, columns: &[(String, DataType)], binary: &[bool]) -> Done {
     let Ok(count) = i16::try_from(columns.len()) else {
         return Err(Error::Query("too many columns".into()).into());
@@ -893,15 +976,6 @@ fn send_row(out: &mut impl Write, row: &[Value], binary: &[bool]) -> io::Result<
     })
 }
 
-fn message(out: &mut Vec<u8>, kind: u8, content: impl FnOnce(&mut Vec<u8>)) {
-    out.push(kind);
-    let start = out.len();
-    out.extend([0; 4]);
-    content(out);
-    let length = (out.len() - start) as u32;
-    out[start..start + 4].copy_from_slice(&length.to_be_bytes());
-}
-
 fn error_message(out: &mut Vec<u8>, severity: &str, code: &str, text: &str) {
     message(out, b'E', |m| {
         for (field, value) in [
@@ -921,27 +995,6 @@ fn error_message(out: &mut Vec<u8>, severity: &str, code: &str, text: &str) {
 fn put_text(out: &mut Vec<u8>, text: &str) {
     out.extend(text.bytes().filter(|b| *b != 0));
     out.push(0);
-}
-
-fn read_content(input: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
-    let mut length = [0; 4];
-    input.read_exact(&mut length)?;
-    let length = (u32::from_be_bytes(length) as usize)
-        .checked_sub(4)
-        .filter(|n| *n <= max)
-        .ok_or_else(bad_message)?;
-    // Memory grows with what really arrives, not with what was announced.
-    let mut content = Vec::new();
-    input.take(length as u64).read_to_end(&mut content)?;
-    if content.len() == length {
-        Ok(content)
-    } else {
-        Err(io::ErrorKind::UnexpectedEof.into())
-    }
-}
-
-fn bad_message() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "bad message")
 }
 
 /// Whether value `i` is binary. One format may stand for all values, and none

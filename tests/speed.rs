@@ -12,6 +12,7 @@ use gzsql::disk::Disk;
 use gzsql::engine::{Collected, Database, Receiver};
 use gzsql::error::Error;
 use gzsql::parser::parse;
+use gzsql::users::Role;
 use gzsql::value::{DataType, Value};
 
 use common::{MemoryDisk, database, error, query, random};
@@ -418,11 +419,15 @@ fn snapshots_do_not_change() {
     let read = |snapshot: &gzsql::engine::Snapshot, n: i64| {
         let mut found = Collected::default();
         let cancelled = Arc::new(AtomicBool::new(false));
-        snapshot.query(&sum, cancelled.clone(), &mut found).unwrap();
+        snapshot
+            .query(&Role::Owner, &sum, cancelled.clone(), &mut found)
+            .unwrap();
         let wanted = [1000, 1000 * n, n, n].map(Value::Int);
         assert_eq!(found.rows, [wanted]);
         let mut found = Collected::default();
-        snapshot.query(&by_index, cancelled, &mut found).unwrap();
+        snapshot
+            .query(&Role::Owner, &by_index, cancelled, &mut found)
+            .unwrap();
         assert_eq!(found.rows, [[Value::Int(n)]]);
     };
     let done = AtomicBool::new(false);
@@ -478,15 +483,23 @@ fn a_snapshot_only_reads() {
     let snapshot = db.snapshot();
     for sql in ["INSERT INTO t VALUES (1)", "DROP TABLE t", "BEGIN"] {
         let statement = parse(sql).unwrap().unwrap();
-        let result = snapshot.query(&statement, Arc::default(), &mut Collected::default());
+        let result = snapshot.query(
+            &Role::Owner,
+            &statement,
+            Arc::default(),
+            &mut Collected::default(),
+        );
         assert!(result.is_err(), "{sql}");
     }
     let statement = parse("SELECT * FROM t").unwrap().unwrap();
     let cancelled = Arc::new(AtomicBool::new(true));
     let mut db = database(&["CREATE TABLE t (a INT)", "INSERT INTO t VALUES (1)"]);
-    let result = db
-        .snapshot()
-        .query(&statement, cancelled, &mut Collected::default());
+    let result = db.snapshot().query(
+        &Role::Owner,
+        &statement,
+        cancelled,
+        &mut Collected::default(),
+    );
     assert!(matches!(result, Err(Error::Cancelled)));
     assert_eq!(query(&mut db, "SELECT * FROM t"), ["1"]);
 }

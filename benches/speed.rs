@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use gzsql::engine::{Database, Receiver, Snapshot};
 use gzsql::parser::parse;
+use gzsql::users::Role;
 use gzsql::value::{DataType, Value};
 
 const CUSTOMERS: usize = 10_000;
@@ -86,7 +87,7 @@ fn read(snapshot: &Snapshot, sql: &str) -> usize {
     let mut count = Count(0);
     let cancelled = Arc::new(AtomicBool::new(false));
     snapshot
-        .query(&statement, cancelled, &mut count)
+        .query(&Role::Owner, &statement, cancelled, &mut count)
         .unwrap_or_else(|error| panic!("{error}: {sql}"));
     count.0
 }
