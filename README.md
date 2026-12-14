@@ -5,6 +5,10 @@
   </picture>
 </h1>
 
+<p align="center">
+  <a href="https://github.com/ZakirAliyev/gzSQL/actions/workflows/ci.yml"><img src="https://github.com/ZakirAliyev/gzSQL/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+</p>
+
 A small SQL database written from scratch in Rust, with no dependencies.
 
 It has its own SQL parser, B+Tree storage, crash-safe transactions, a query
