@@ -1,27 +1,75 @@
-//! Conditions, made ready to run: names become column positions and types are
-//! checked once, before any row is read.
+//! Expressions that are ready to run: names have become column positions, and
+//! types are checked. (`bind` makes them.)
 
 use std::cmp::Ordering;
+use std::rc::Rc;
 
-use crate::ast::{AggregateFunction, Column, ColumnName, CompareOp, Expr, MathOp, Suffix};
+use crate::ast::{CompareOp, MathOp};
 use crate::datetime;
 use crate::error::{Error, Result};
-use crate::functions::{Function, Kind};
+use crate::functions::Function;
 use crate::json::Json;
+use crate::query::{Found, Query};
 use crate::value::{DataType, DecimalSize, Value, common_type};
 
-/// A table that the names in an expression may refer to. A query works on one
-/// long row: the columns of its first table, then of its second, and so on.
-pub struct ScopeTable<'a> {
-    pub name: &'a str,
-    pub columns: &'a [Column],
+/// Runs the queries inside an expression.
+pub trait Queries {
+    /// The first `max` rows of a query. `outer` holds its values from outside.
+    fn rows(&mut self, query: &Query, outer: &[Value], max: usize) -> Result<Rc<Found>>;
+}
+
+/// For places where a query cannot be used.
+pub struct NoQueries;
+
+impl Queries for NoQueries {
+    fn rows(&mut self, _: &Query, _: &[Value], _: usize) -> Result<Rc<Found>> {
+        Err(Error::Query("a query cannot be used here".into()))
+    }
+}
+
+/// A query inside another one. It cannot see the columns of the other, so what
+/// it needs of them is handed in: `outer[i]` gives its `Bound::Outer(i)`.
+#[derive(Clone)]
+pub struct Nested {
+    pub query: Rc<Query>,
+    pub outer: Vec<Bound>,
+}
+
+impl Nested {
+    pub fn outer_values(&self, row: &[Value], queries: &mut dyn Queries) -> Result<Vec<Value>> {
+        let values = self.outer.iter().map(|expr| expr.eval(row, queries));
+        values.collect()
+    }
+}
+
+impl PartialEq for Nested {
+    fn eq(&self, other: &Nested) -> bool {
+        Rc::ptr_eq(&self.query, &other.query) && self.outer == other.outer
+    }
 }
 
 #[derive(Clone, PartialEq)]
 pub enum Bound {
-    /// Position in the long row.
+    /// Position in the long row: the columns of the query's first table, then
+    /// those of its second, and so on.
     Column(usize),
+    /// A value from outside the query; it becomes a Literal before it runs.
+    Outer(usize, DataType),
+    /// The result of an aggregate or of a window function. These become columns
+    /// once it is known where they stand in the row.
+    Aggregate(usize),
+    Window(usize),
     Literal(Value),
+    /// The one value that a query gives.
+    Query(Nested),
+    Exists(Nested),
+    InQuery {
+        expr: Box<Bound>,
+        query: Nested,
+        /// What the values of the query must become to be compared.
+        data_type: Option<DataType>,
+        negated: bool,
+    },
     Math(Box<Bound>, Vec<(MathOp, Bound)>),
     /// Also holds the type of the result.
     Call(Function, Vec<Bound>, Option<DataType>),
@@ -64,521 +112,9 @@ pub enum BoundSuffix {
     Part { key: Bound, as_text: bool },
 }
 
-pub fn column_index(name: &str, columns: &[Column]) -> Result<usize> {
-    columns
-        .iter()
-        .position(|c| c.name == name)
-        .ok_or_else(|| Error::Query(format!("no column \"{name}\"")))
-}
-
-/// Finds a column's position in the long row, and its type.
-pub fn resolve(name: &ColumnName, scope: &[ScopeTable]) -> Result<(usize, DataType)> {
-    if let Some(table) = &name.table
-        && !scope.iter().any(|t| t.name == table)
-    {
-        return Err(Error::Query(format!("no table \"{table}\" in this query")));
-    }
-    let mut found = None;
-    let mut position = 0;
-    for table in scope {
-        let searched = name.table.as_ref().is_none_or(|t| t == table.name);
-        for column in table.columns {
-            if searched && column.name == name.name {
-                if found.is_some() {
-                    return Err(Error::Query(format!(
-                        "column \"{0}\" is in several tables; write table.{0}",
-                        name.name
-                    )));
-                }
-                found = Some((position, column.data_type));
-            }
-            position += 1;
-        }
-    }
-    found.ok_or_else(|| Error::Query(format!("no column \"{}\"", name.name)))
-}
-
-/// Binds an expression that must not contain aggregates. Returns its type too;
-/// `None` is the type of a bare NULL.
-pub fn bind(expr: &Expr, scope: &[ScopeTable]) -> Result<(Bound, Option<DataType>)> {
-    Binder::new(scope).bind(expr)
-}
-
-/// The same for a condition.
-pub fn bind_bool(expr: &Expr, scope: &[ScopeTable]) -> Result<Bound> {
-    Binder::new(scope).bind_bool(expr)
-}
-
-#[derive(PartialEq)]
-pub struct Aggregate {
-    pub function: AggregateFunction,
-    pub distinct: bool,
-    /// `None` for COUNT(*).
-    pub argument: Option<Bound>,
-}
-
-pub struct Binder<'a> {
-    pub scope: &'a [ScopeTable<'a>],
-    /// The aggregates found so far, or `None` where they are not allowed. Each
-    /// becomes a column after the last one of the long row.
-    pub aggregates: Option<Vec<Aggregate>>,
-    /// While a statement is described but not run: what is known about the
-    /// types of `$1`, `$2` and so on. A parameter gets its type from what it is
-    /// used with: in `id = $1` it has the type of `id`.
-    pub parameters: Option<Vec<Option<DataType>>>,
-}
-
-impl<'a> Binder<'a> {
-    pub fn new(scope: &'a [ScopeTable<'a>]) -> Binder<'a> {
-        Binder {
-            scope,
-            aggregates: None,
-            parameters: None,
-        }
-    }
-
-    /// Returns the type too; `None` is the type of a bare NULL.
-    pub fn bind(&mut self, expr: &Expr) -> Result<(Bound, Option<DataType>)> {
-        let bool_type = Some(DataType::Bool);
-        Ok(match expr {
-            Expr::Column(name) => {
-                let (position, data_type) = resolve(name, self.scope)?;
-                (Bound::Column(position), Some(data_type))
-            }
-            Expr::Literal(v) => (Bound::Literal(v.clone()), v.data_type()),
-            Expr::Parameter(n) => {
-                let Some(parameters) = &mut self.parameters else {
-                    return Err(Error::Query(format!("no value for ${n}")));
-                };
-                if parameters.len() < *n {
-                    parameters.resize(*n, None);
-                }
-                (Bound::Literal(Value::Null), parameters[n - 1])
-            }
-            Expr::Aggregate {
-                function,
-                distinct,
-                argument,
-            } => self.bind_aggregate(*function, *distinct, argument.as_deref())?,
-            Expr::Math(first, rest) => self.bind_math(first, rest)?,
-            Expr::Call(function, values) => self.bind_call(*function, values)?,
-            Expr::Suffixes(expr, suffixes) => self.bind_suffixes(expr, suffixes)?,
-            Expr::Compare(left, op, right) => {
-                let (left, right) = self.bind_compared(left, [&**right])?;
-                let right = right
-                    .into_iter()
-                    .next()
-                    .unwrap_or(Bound::Literal(Value::Null));
-                (
-                    Bound::Compare(Box::new(left), *op, Box::new(right)),
-                    bool_type,
-                )
-            }
-            Expr::IsNull { expr, negated } => {
-                let expr = Box::new(self.bind(expr)?.0);
-                let negated = *negated;
-                (Bound::IsNull { expr, negated }, bool_type)
-            }
-            Expr::Like {
-                expr,
-                pattern,
-                negated,
-            } => (
-                Bound::Like {
-                    expr: Box::new(self.bind_text(expr)?),
-                    pattern: Box::new(self.bind_text(pattern)?),
-                    negated: *negated,
-                },
-                bool_type,
-            ),
-            Expr::In {
-                expr,
-                list,
-                negated,
-            } => {
-                let (expr, list) = self.bind_compared(expr, list)?;
-                let bound = Bound::In {
-                    expr: Box::new(expr),
-                    list,
-                    negated: *negated,
-                };
-                (bound, bool_type)
-            }
-            Expr::Between {
-                expr,
-                low,
-                high,
-                negated,
-            } => {
-                let (expr, bounds) = self.bind_compared(expr, [&**low, &**high])?;
-                let mut bounds = bounds.into_iter().map(Box::new);
-                let null = || Box::new(Bound::Literal(Value::Null));
-                let bound = Bound::Between {
-                    expr: Box::new(expr),
-                    low: bounds.next().unwrap_or_else(null),
-                    high: bounds.next().unwrap_or_else(null),
-                    negated: *negated,
-                };
-                (bound, bool_type)
-            }
-            Expr::Case {
-                operand,
-                branches,
-                otherwise,
-            } => {
-                let when = branches.iter().map(|(when, _)| when);
-                let (operand, when) = match operand {
-                    None => (
-                        None,
-                        when.map(|w| self.bind_bool(w)).collect::<Result<_>>()?,
-                    ),
-                    Some(operand) => {
-                        let (operand, when) = self.bind_compared(operand, when)?;
-                        (Some(Box::new(operand)), when)
-                    }
-                };
-                let null = Expr::Literal(Value::Null);
-                let results = branches.iter().map(|(_, then)| then);
-                let results = results.chain([otherwise.as_deref().unwrap_or(&null)]);
-                let (mut then, data_type) = self.bind_same("CASE", results)?;
-                let otherwise = then.pop().unwrap_or(Bound::Literal(Value::Null));
-                let case = Bound::Case {
-                    operand,
-                    branches: when.into_iter().zip(then).collect(),
-                    otherwise: Box::new(otherwise),
-                };
-                (case, data_type)
-            }
-            Expr::Not(e) => (Bound::Not(Box::new(self.bind_bool(e)?)), bool_type),
-            Expr::And(parts) => (Bound::And(self.bind_all(parts)?), bool_type),
-            Expr::Or(parts) => (Bound::Or(self.bind_all(parts)?), bool_type),
-        })
-    }
-
-    /// Learns the type of a parameter, unless it is known already.
-    pub fn note(&mut self, expr: &Expr, data_type: Option<DataType>) {
-        if let (Expr::Parameter(n), Some(parameters)) = (expr, &mut self.parameters)
-            && let Some(known) = parameters.get_mut(n - 1)
-        {
-            *known = known.or(data_type);
-        }
-    }
-
-    /// Binds a value and what it is compared with.
-    fn bind_compared<'e>(
-        &mut self,
-        expr: &Expr,
-        others: impl IntoIterator<Item = &'e Expr>,
-    ) -> Result<(Bound, Vec<Bound>)> {
-        let (mut bound, mut data_type) = self.bind(expr)?;
-        let mut other_type = None;
-        let mut list = Vec::new();
-        for other in others {
-            let (mut value, mut value_type) = self.bind(other)?;
-            self.note(other, data_type);
-            read_quoted(&mut bound, &mut data_type, value_type)?;
-            read_quoted(&mut value, &mut value_type, data_type)?;
-            if let (Some(a), Some(b)) = (data_type, value_type)
-                && !a.comparable(b)
-            {
-                return Err(Error::Query(format!("cannot compare {a} with {b}")));
-            }
-            other_type = common_type(other_type, value_type);
-            list.push(value);
-        }
-        self.note(expr, other_type);
-        Ok((bound, list))
-    }
-
-    /// Binds values of which one will be the result, so that they get one type.
-    fn bind_same<'e>(
-        &mut self,
-        place: &str,
-        values: impl IntoIterator<Item = &'e Expr>,
-    ) -> Result<(Vec<Bound>, Option<DataType>)> {
-        let mut list = Vec::new();
-        for expr in values {
-            let (bound, data_type) = self.bind(expr)?;
-            list.push((expr, bound, data_type));
-        }
-        let types = || list.iter().filter_map(|(_, _, data_type)| *data_type);
-        // A text in quotes becomes a date if the others are dates.
-        let quoted = types().find(|t| t.is_quoted());
-        for (_, bound, data_type) in &mut list {
-            read_quoted(bound, data_type, quoted)?;
-        }
-        let types = list.iter().map(|(_, _, data_type)| *data_type);
-        let common = types.fold(None, common_type);
-        let mut result = Vec::new();
-        for (expr, bound, data_type) in list {
-            self.note(expr, common);
-            match (data_type, common) {
-                (Some(from), Some(to)) if from != to => {
-                    if !from.widens_to(to) {
-                        return Err(Error::Query(format!(
-                            "{place} cannot give both {to} and {from}"
-                        )));
-                    }
-                    let cast = vec![BoundSuffix::Cast(to, None)];
-                    result.push(Bound::Suffixes(Box::new(bound), cast));
-                }
-                _ => result.push(bound),
-            }
-        }
-        Ok((result, common))
-    }
-
-    fn bind_math(
-        &mut self,
-        first: &Expr,
-        rest: &[(MathOp, Expr)],
-    ) -> Result<(Bound, Option<DataType>)> {
-        let (first_bound, mut data_type) = self.bind(first)?;
-        check_math(data_type)?;
-        let mut bound = Vec::new();
-        let mut has_date = data_type == Some(DataType::Date);
-        for (op, part) in rest {
-            let (value, part_type) = self.bind(part)?;
-            check_math(part_type)?;
-            has_date |= part_type == Some(DataType::Date);
-            data_type = math_type(data_type, *op, part_type)?;
-            bound.push((*op, value));
-        }
-        let wanted = if has_date {
-            DataType::Int // a number of days
-        } else {
-            data_type.unwrap_or(DataType::Float)
-        };
-        for part in std::iter::once(first).chain(rest.iter().map(|(_, part)| part)) {
-            self.note(part, Some(wanted));
-        }
-        // Two NULLs give a NULL, which still needs a type for the client.
-        let data_type = data_type.or(Some(DataType::Float));
-        Ok((Bound::Math(Box::new(first_bound), bound), data_type))
-    }
-
-    fn bind_call(
-        &mut self,
-        function: Function,
-        values: &[Expr],
-    ) -> Result<(Bound, Option<DataType>)> {
-        let kinds = function.kinds(values.len())?;
-        if kinds[0] == Kind::Same {
-            let (bound, data_type) = self.bind_same(function.name(), values)?;
-            return Ok((Bound::Call(function, bound, data_type), data_type));
-        }
-        let mut list = Vec::new();
-        let mut types = Vec::new();
-        for (expr, kind) in values.iter().zip(kinds) {
-            let (mut bound, mut data_type) = self.bind(expr)?;
-            match kind {
-                Kind::Time => {
-                    read_quoted(&mut bound, &mut data_type, Some(DataType::Date))?;
-                }
-                Kind::Json => {
-                    read_quoted(&mut bound, &mut data_type, Some(DataType::Json))?;
-                }
-                _ => {}
-            }
-            if let Some(found) = data_type
-                && !kind.accepts(found)
-            {
-                return Err(Error::Query(format!(
-                    "{} needs {}, got {found}",
-                    function.name(),
-                    kind.name()
-                )));
-            }
-            self.note(expr, kind.usual_type());
-            list.push(bound);
-            types.push(data_type);
-        }
-        let is_text = |t: &Option<DataType>| t.is_none_or(|t| t == DataType::Text);
-        if function == Function::Join && !types.iter().any(is_text) {
-            return Err(Error::Query("|| needs TEXT on one side".into()));
-        }
-        let data_type = function.result_type(&types);
-        Ok((Bound::Call(function, list, data_type), data_type))
-    }
-
-    fn bind_suffixes(
-        &mut self,
-        expr: &Expr,
-        suffixes: &[Suffix],
-    ) -> Result<(Bound, Option<DataType>)> {
-        let (mut bound, mut data_type) = self.bind(expr)?;
-        let mut list = Vec::new();
-        for (i, suffix) in suffixes.iter().enumerate() {
-            match suffix {
-                Suffix::Cast(to, size) => {
-                    if i == 0 {
-                        self.note(expr, Some(*to));
-                    }
-                    if let Some(from) = data_type
-                        && !from.casts_to(*to)
-                    {
-                        return Err(Error::Query(format!("{from} cannot become {to}")));
-                    }
-                    data_type = Some(*to);
-                    list.push(BoundSuffix::Cast(*to, *size));
-                }
-                Suffix::Part { key, as_text } => {
-                    if i == 0 {
-                        self.note(expr, Some(DataType::Json));
-                        read_quoted(&mut bound, &mut data_type, Some(DataType::Json))?;
-                    }
-                    if let Some(other) = data_type
-                        && other != DataType::Json
-                    {
-                        return Err(Error::Query(format!("-> needs JSON, got {other}")));
-                    }
-                    let (key_bound, key_type) = self.bind(key)?;
-                    if !matches!(key_type, None | Some(DataType::Text | DataType::Int)) {
-                        return Err(Error::Query(
-                            "-> needs a name or a position in a list".into(),
-                        ));
-                    }
-                    self.note(key, Some(DataType::Text));
-                    let (key, as_text) = (key_bound, *as_text);
-                    data_type = Some(if as_text {
-                        DataType::Text
-                    } else {
-                        DataType::Json
-                    });
-                    list.push(BoundSuffix::Part { key, as_text });
-                }
-            }
-        }
-        let mut bound = Bound::Suffixes(Box::new(bound), list);
-        // `DATE '2026-12-14'` is a fixed value, which an index can look for.
-        if self.parameters.is_none() && bound.is_fixed() {
-            bound = Bound::Literal(bound.eval(&[])?);
-        }
-        Ok((bound, data_type))
-    }
-
-    fn bind_text(&mut self, expr: &Expr) -> Result<Bound> {
-        self.bind_typed(expr, DataType::Text, |data_type| {
-            format!("LIKE needs TEXT, got {data_type}")
-        })
-    }
-
-    /// Binds a condition.
-    pub fn bind_bool(&mut self, expr: &Expr) -> Result<Bound> {
-        self.bind_typed(expr, DataType::Bool, |data_type| {
-            format!("a condition must be BOOL, this one is {data_type}")
-        })
-    }
-
-    /// Binds a value that must have the type `wanted`.
-    fn bind_typed(
-        &mut self,
-        expr: &Expr,
-        wanted: DataType,
-        complaint: impl Fn(DataType) -> String,
-    ) -> Result<Bound> {
-        let (bound, data_type) = self.bind(expr)?;
-        match data_type {
-            Some(other) if other != wanted => Err(Error::Query(complaint(other))),
-            _ => {
-                self.note(expr, Some(wanted));
-                Ok(bound)
-            }
-        }
-    }
-
-    fn bind_all(&mut self, parts: &[Expr]) -> Result<Vec<Bound>> {
-        parts.iter().map(|p| self.bind_bool(p)).collect()
-    }
-
-    fn bind_aggregate(
-        &mut self,
-        function: AggregateFunction,
-        distinct: bool,
-        argument: Option<&Expr>,
-    ) -> Result<(Bound, Option<DataType>)> {
-        // While it is taken out, an aggregate inside this one is an error.
-        let Some(mut aggregates) = self.aggregates.take() else {
-            return Err(Error::Query(format!(
-                "{function} cannot be used here; to filter groups, use HAVING"
-            )));
-        };
-        let (argument, argument_type) = match argument {
-            None => (None, None),
-            Some(expr) => {
-                let (bound, data_type) = self.bind(expr)?;
-                (Some(bound), data_type)
-            }
-        };
-        let adds = matches!(function, AggregateFunction::Sum | AggregateFunction::Avg);
-        if let Some(other) = argument_type
-            && adds
-            && !other.is_number()
-        {
-            return Err(Error::Query(format!(
-                "{function} needs a number, got {other}"
-            )));
-        }
-        let data_type = match function {
-            AggregateFunction::Count => Some(DataType::Int),
-            AggregateFunction::Avg if argument_type == Some(DataType::Decimal) => argument_type,
-            AggregateFunction::Avg => Some(DataType::Float),
-            _ => argument_type,
-        };
-        let aggregate = Aggregate {
-            function,
-            distinct,
-            argument,
-        };
-        // The same one in SELECT and ORDER BY is worked out once.
-        let known = aggregates.iter().position(|a| *a == aggregate);
-        let i = known.unwrap_or(aggregates.len());
-        if known.is_none() {
-            aggregates.push(aggregate);
-        }
-        self.aggregates = Some(aggregates);
-        let width: usize = self.scope.iter().map(|t| t.columns.len()).sum();
-        Ok((Bound::Column(width + i), data_type))
-    }
-}
-
-/// Dates and the like can only be written as text in quotes. Where one is
-/// expected, such a text becomes it: in `day > '2026-12-14'`.
-fn read_quoted(
-    bound: &mut Bound,
-    data_type: &mut Option<DataType>,
-    wanted: Option<DataType>,
-) -> Result<()> {
-    let (Bound::Literal(Value::Text(text)), Some(mut wanted)) = (&*bound, wanted) else {
-        return Ok(());
-    };
-    if !wanted.is_quoted() {
-        return Ok(());
-    }
-    if wanted == DataType::Date && !datetime::is_plain_date(text) {
-        wanted = DataType::Timestamp; // do not lose the time
-    }
-    let value = Value::Text(text.clone()).cast(wanted, None)?;
-    *bound = Bound::Literal(value);
-    *data_type = Some(wanted);
-    Ok(())
-}
-
-fn check_math(data_type: Option<DataType>) -> Result<()> {
-    match data_type {
-        Some(DataType::Timestamp) => Err(Error::Query(
-            "cannot calculate with TIMESTAMP; use DATE_ADD or DATE_DIFF".into(),
-        )),
-        Some(other) if !other.is_number() && other != DataType::Date => {
-            Err(Error::Query(format!("cannot calculate with {other}")))
-        }
-        _ => Ok(()),
-    }
-}
-
 /// The type of `a op b`. A date plus or minus a number of days is a date, and
 /// the difference of two dates is a number of days.
-fn math_type(a: Option<DataType>, op: MathOp, b: Option<DataType>) -> Result<Option<DataType>> {
+pub fn math_type(a: Option<DataType>, op: MathOp, b: Option<DataType>) -> Result<Option<DataType>> {
     let date = Some(DataType::Date);
     if a != date && b != date {
         return Ok(common_type(a, b));
@@ -606,7 +142,15 @@ impl Bound {
     /// The expressions directly inside this one.
     pub fn parts(&self) -> Vec<&Bound> {
         match self {
-            Bound::Column(_) | Bound::Literal(_) => Vec::new(),
+            Bound::Column(_)
+            | Bound::Outer(..)
+            | Bound::Aggregate(_)
+            | Bound::Window(_)
+            | Bound::Literal(_) => Vec::new(),
+            Bound::Query(query) | Bound::Exists(query) => query.outer.iter().collect(),
+            Bound::InQuery { expr, query, .. } => {
+                std::iter::once(&**expr).chain(&query.outer).collect()
+            }
             Bound::Math(first, rest) => {
                 let rest = rest.iter().map(|(_, part)| part);
                 std::iter::once(&**first).chain(rest).collect()
@@ -643,7 +187,15 @@ impl Bound {
     /// The same, to change them.
     pub fn parts_mut(&mut self) -> Vec<&mut Bound> {
         match self {
-            Bound::Column(_) | Bound::Literal(_) => Vec::new(),
+            Bound::Column(_)
+            | Bound::Outer(..)
+            | Bound::Aggregate(_)
+            | Bound::Window(_)
+            | Bound::Literal(_) => Vec::new(),
+            Bound::Query(query) | Bound::Exists(query) => query.outer.iter_mut().collect(),
+            Bound::InQuery { expr, query, .. } => std::iter::once(&mut **expr)
+                .chain(&mut query.outer)
+                .collect(),
             Bound::Math(first, rest) => {
                 let rest = rest.iter_mut().map(|(_, part)| part);
                 std::iter::once(&mut **first).chain(rest).collect()
@@ -681,7 +233,10 @@ impl Bound {
     pub fn data_type(&self, columns: &[DataType]) -> Option<DataType> {
         match self {
             Bound::Column(i) => Some(columns[*i]),
+            Bound::Outer(_, data_type) => Some(*data_type),
+            Bound::Aggregate(_) | Bound::Window(_) => None,
             Bound::Literal(v) => v.data_type(),
+            Bound::Query(nested) => nested.query.columns[0].1,
             Bound::Math(first, rest) => {
                 let first = first.data_type(columns);
                 rest.iter().fold(first, |sum, (op, part)| {
@@ -718,30 +273,94 @@ impl Bound {
         }
     }
 
+    /// Puts something else in the place of some parts: `change` returns it, or
+    /// `None` to leave a part and look inside it.
+    pub fn replace(&mut self, change: &mut dyn FnMut(&Bound) -> Option<Bound>) {
+        match change(self) {
+            Some(new) => *self = new,
+            None => {
+                for part in self.parts_mut() {
+                    part.replace(change);
+                }
+            }
+        }
+    }
+
     /// Whether the value is the same for every row.
-    fn is_fixed(&self) -> bool {
-        !matches!(self, Bound::Column(_)) && self.parts().iter().all(|part| part.is_fixed())
+    pub fn is_fixed(&self) -> bool {
+        let varies = matches!(
+            self,
+            Bound::Column(_) | Bound::Outer(..) | Bound::Aggregate(_) | Bound::Window(_)
+        );
+        !varies && self.parts().iter().all(|part| part.is_fixed())
+    }
+
+    /// Whether it needs a value from outside the query.
+    pub fn uses_outer(&self) -> bool {
+        matches!(self, Bound::Outer(..)) || self.parts().iter().any(|part| part.uses_outer())
+    }
+
+    pub fn has_query(&self) -> bool {
+        matches!(
+            self,
+            Bound::Query(_) | Bound::Exists(_) | Bound::InQuery { .. }
+        ) || self.parts().iter().any(|part| part.has_query())
     }
 
     /// A row is kept only if the condition is true; unknown (NULL) drops it.
-    pub fn matches(&self, row: &[Value]) -> Result<bool> {
-        Ok(self.eval(row)? == Value::Bool(true))
+    pub fn matches(&self, row: &[Value], queries: &mut dyn Queries) -> Result<bool> {
+        Ok(self.eval(row, queries)? == Value::Bool(true))
     }
 
-    pub fn eval(&self, row: &[Value]) -> Result<Value> {
+    pub fn eval(&self, row: &[Value], queries: &mut dyn Queries) -> Result<Value> {
         Ok(match self {
             Bound::Column(i) => row[*i].clone(),
             Bound::Literal(v) => v.clone(),
+            Bound::Outer(..) | Bound::Aggregate(_) | Bound::Window(_) => {
+                return Err(Error::Query("a value is used before it is known".into()));
+            }
+            Bound::Query(nested) => {
+                let outer = nested.outer_values(row, queries)?;
+                let found = queries.rows(&nested.query, &outer, 2)?;
+                match &found.rows[..] {
+                    [] => Value::Null,
+                    [row] => row[0].clone(),
+                    _ => {
+                        return Err(Error::Query(
+                            "a query used as a value gave more than one row".into(),
+                        ));
+                    }
+                }
+            }
+            Bound::Exists(nested) => {
+                let outer = nested.outer_values(row, queries)?;
+                let found = queries.rows(&nested.query, &outer, 1)?;
+                Value::Bool(!found.rows.is_empty())
+            }
+            Bound::InQuery {
+                expr,
+                query: nested,
+                data_type,
+                negated,
+            } => {
+                let value = expr.eval(row, queries)?;
+                let outer = nested.outer_values(row, queries)?;
+                let found = queries.rows(&nested.query, &outer, usize::MAX)?;
+                match found.contains(&value, *data_type)? {
+                    Some(is_in) => Value::Bool(is_in != *negated),
+                    None => Value::Null,
+                }
+            }
             Bound::Math(first, rest) => {
-                let mut result = first.eval(row)?;
+                let mut result = first.eval(row, queries)?;
                 for (op, part) in rest {
-                    result = calculate(&result, *op, &part.eval(row)?)?;
+                    result = calculate(&result, *op, &part.eval(row, queries)?)?;
                 }
                 result
             }
             Bound::Call(Function::Coalesce, values, _) => {
                 for value in values {
-                    let value = value.eval(row)?;
+                    let value = value.eval(row, queries)?;
                     if value != Value::Null {
                         return Ok(value); // the rest is not worked out
                     }
@@ -749,40 +368,42 @@ impl Bound {
                 Value::Null
             }
             Bound::Call(function, values, _) => {
-                let values = values.iter().map(|value| value.eval(row));
+                let values = values.iter().map(|value| value.eval(row, queries));
                 function.call(&values.collect::<Result<Vec<_>>>()?)?
             }
             Bound::Suffixes(expr, suffixes) => {
-                let mut value = expr.eval(row)?;
+                let mut value = expr.eval(row, queries)?;
                 for suffix in suffixes {
                     value = match suffix {
                         BoundSuffix::Cast(data_type, size) => value.cast(*data_type, *size)?,
                         BoundSuffix::Part { key, as_text } => {
-                            json_part(&value, &key.eval(row)?, *as_text)
+                            json_part(&value, &key.eval(row, queries)?, *as_text)
                         }
                     };
                 }
                 value
             }
-            Bound::Compare(left, op, right) => match left.eval(row)?.compare(&right.eval(row)?) {
-                None => Value::Null,
-                Some(ord) => Value::Bool(match op {
-                    CompareOp::Eq => ord == Ordering::Equal,
-                    CompareOp::NotEq => ord != Ordering::Equal,
-                    CompareOp::Lt => ord == Ordering::Less,
-                    CompareOp::LtEq => ord != Ordering::Greater,
-                    CompareOp::Gt => ord == Ordering::Greater,
-                    CompareOp::GtEq => ord != Ordering::Less,
-                }),
-            },
+            Bound::Compare(left, op, right) => {
+                match left.eval(row, queries)?.compare(&right.eval(row, queries)?) {
+                    None => Value::Null,
+                    Some(ord) => Value::Bool(match op {
+                        CompareOp::Eq => ord == Ordering::Equal,
+                        CompareOp::NotEq => ord != Ordering::Equal,
+                        CompareOp::Lt => ord == Ordering::Less,
+                        CompareOp::LtEq => ord != Ordering::Greater,
+                        CompareOp::Gt => ord == Ordering::Greater,
+                        CompareOp::GtEq => ord != Ordering::Less,
+                    }),
+                }
+            }
             Bound::IsNull { expr, negated } => {
-                Value::Bool((expr.eval(row)? == Value::Null) != *negated)
+                Value::Bool((expr.eval(row, queries)? == Value::Null) != *negated)
             }
             Bound::Like {
                 expr,
                 pattern,
                 negated,
-            } => match (expr.eval(row)?, pattern.eval(row)?) {
+            } => match (expr.eval(row, queries)?, pattern.eval(row, queries)?) {
                 (Value::Text(text), Value::Text(pattern)) => {
                     Value::Bool(is_like(&text, &pattern)? != *negated)
                 }
@@ -793,10 +414,10 @@ impl Bound {
                 list,
                 negated,
             } => {
-                let value = expr.eval(row)?;
+                let value = expr.eval(row, queries)?;
                 let mut result = Value::Bool(*negated);
                 for item in list {
-                    match value.compare(&item.eval(row)?) {
+                    match value.compare(&item.eval(row, queries)?) {
                         Some(Ordering::Equal) => return Ok(Value::Bool(!negated)),
                         Some(_) => {}
                         None => result = Value::Null, // it might have been equal
@@ -810,9 +431,11 @@ impl Bound {
                 high,
                 negated,
             } => {
-                let value = expr.eval(row)?;
-                let above = value.compare(&low.eval(row)?).map(Ordering::is_ge);
-                let below = value.compare(&high.eval(row)?).map(Ordering::is_le);
+                let value = expr.eval(row, queries)?;
+                let above = value.compare(&low.eval(row, queries)?).map(Ordering::is_ge);
+                let below = value
+                    .compare(&high.eval(row, queries)?)
+                    .map(Ordering::is_le);
                 match (above, below) {
                     (Some(false), _) | (_, Some(false)) => Value::Bool(*negated),
                     (Some(true), Some(true)) => Value::Bool(!negated),
@@ -824,26 +447,28 @@ impl Bound {
                 branches,
                 otherwise,
             } => {
-                let operand = operand.as_ref().map(|o| o.eval(row)).transpose()?;
+                let operand = operand.as_ref().map(|o| o.eval(row, queries)).transpose()?;
                 let mut result = &**otherwise;
                 for (when, then) in branches {
                     let found = match &operand {
-                        None => when.matches(row)?,
-                        Some(value) => value.compare(&when.eval(row)?) == Some(Ordering::Equal),
+                        None => when.matches(row, queries)?,
+                        Some(value) => {
+                            value.compare(&when.eval(row, queries)?) == Some(Ordering::Equal)
+                        }
                     };
                     if found {
                         result = then;
                         break;
                     }
                 }
-                result.eval(row)?
+                result.eval(row, queries)?
             }
-            Bound::Not(e) => match e.eval(row)? {
+            Bound::Not(e) => match e.eval(row, queries)? {
                 Value::Bool(b) => Value::Bool(!b),
                 _ => Value::Null,
             },
-            Bound::And(parts) => eval_until(parts, row, false)?,
-            Bound::Or(parts) => eval_until(parts, row, true)?,
+            Bound::And(parts) => eval_until(parts, row, queries, false)?,
+            Bound::Or(parts) => eval_until(parts, row, queries, true)?,
         })
     }
 }
@@ -906,10 +531,15 @@ pub fn like_prefix(pattern: &str) -> String {
 
 /// AND stops at the first false, OR at the first true. Otherwise one unknown
 /// part makes the whole result unknown.
-fn eval_until(parts: &[Bound], row: &[Value], stop: bool) -> Result<Value> {
+fn eval_until(
+    parts: &[Bound],
+    row: &[Value],
+    queries: &mut dyn Queries,
+    stop: bool,
+) -> Result<Value> {
     let mut result = Value::Bool(!stop);
     for part in parts {
-        match part.eval(row)? {
+        match part.eval(row, queries)? {
             Value::Bool(b) if b == stop => return Ok(Value::Bool(stop)),
             Value::Bool(_) => {}
             _ => result = Value::Null,

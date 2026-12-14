@@ -4,12 +4,14 @@
 //! Costs are counted in "rows read during a full scan". They only need to be
 //! good enough to tell a fast plan from a slow one.
 
+use std::rc::Rc;
+
 use crate::ast::CompareOp;
 use crate::btree;
+use crate::catalog::{Index, Table};
 use crate::codec::{MAX_KEY, MIN_KEY, NULL_KEY, entry_value, index_key, prefix_keys};
-use crate::engine::{Index, Table};
 use crate::error::Result;
-use crate::expr::{Bound, like_prefix};
+use crate::expr::{Bound, Nested, like_prefix};
 use crate::pager::Pager;
 use crate::value::{DataType, Value};
 
@@ -26,20 +28,73 @@ const HASH_COST: f64 = 4.0;
 const GUESS_EQUAL: f64 = 0.1;
 const GUESS_OTHER: f64 = 0.33;
 
+/// The values of longer lists are not looked up one by one.
+const MAX_LIST: usize = 10_000;
+
 /// Tables per query; each is one bit in a `TableSet`.
 pub const MAX_TABLES: usize = 32;
 type TableSet = u32;
 
 /// A table in the query, and where its columns start in the long row.
-pub struct Source<'a> {
-    pub name: &'a str,
-    pub table: &'a Table,
+#[derive(Clone)]
+pub struct Source {
+    pub name: String,
     pub offset: usize,
+    pub kind: SourceKind,
 }
 
-impl Source<'_> {
+#[derive(Clone)]
+pub enum SourceKind {
+    Table(Rc<Table>),
+    /// A query in FROM, a view or a name given by WITH.
+    Query {
+        query: Nested,
+        is_named: bool,
+        /// Its rows are used again and again, so keep them in memory.
+        keep: bool,
+    },
+}
+
+impl Source {
+    pub fn width(&self) -> usize {
+        match &self.kind {
+            SourceKind::Table(table) => table.columns.len(),
+            SourceKind::Query { query, .. } => query.query.columns.len(),
+        }
+    }
+
     pub fn range(&self) -> std::ops::Range<usize> {
-        self.offset..self.offset + self.table.columns.len()
+        self.offset..self.offset + self.width()
+    }
+
+    /// The name and the type of a column, counted from its own first one.
+    pub fn column(&self, i: usize) -> (String, Option<DataType>) {
+        match &self.kind {
+            SourceKind::Table(table) => {
+                let column = &table.columns[i];
+                (column.name.clone(), Some(column.data_type))
+            }
+            SourceKind::Query { query, .. } => query.query.columns[i].clone(),
+        }
+    }
+
+    fn types(&self) -> impl Iterator<Item = DataType> {
+        (0..self.width()).map(|i| match &self.kind {
+            SourceKind::Table(table) => table.columns[i].data_type,
+            SourceKind::Query { query, .. } => query.query.columns[i].1.unwrap_or(DataType::Text),
+        })
+    }
+
+    /// `None` if it is a query.
+    pub fn table(&self) -> Option<&Rc<Table>> {
+        match &self.kind {
+            SourceKind::Table(table) => Some(table),
+            SourceKind::Query { .. } => None,
+        }
+    }
+
+    fn indexes(&self) -> &[Index] {
+        self.table().map_or(&[], |table| &table.indexes)
     }
 }
 
@@ -51,16 +106,17 @@ pub struct Condition {
 }
 
 impl Condition {
-    pub fn list(bound: Bound, sources: &[Source]) -> Vec<Condition> {
+    pub fn list(conditions: &[Bound], sources: &[Source]) -> Vec<Condition> {
         let table_of = |column| sources.iter().position(|s| s.range().contains(&column));
-        let parts = bound.into_parts().into_iter();
-        parts
-            .map(|bound| {
-                let mut tables = 0;
-                bound.visit_columns(&mut |c| tables |= table_of(c).map_or(0, |t| 1 << t));
-                Condition { bound, tables }
-            })
-            .collect()
+        let conditions = conditions.iter().map(|bound| {
+            let mut tables = 0;
+            bound.visit_columns(&mut |c| tables |= table_of(c).map_or(0, |t| 1 << t));
+            Condition {
+                bound: bound.clone(),
+                tables,
+            }
+        });
+        conditions.collect()
     }
 }
 
@@ -79,6 +135,8 @@ pub enum Access {
     /// Position of the index in the table's list, and the parts to read: in
     /// order, without overlap.
     Index(usize, Vec<KeyRange>),
+    /// Rows whose numbers are known already.
+    Rows(Vec<u64>),
 }
 
 pub enum Method {
@@ -126,7 +184,7 @@ struct Info {
 }
 
 struct Planner<'a> {
-    sources: &'a [Source<'a>],
+    sources: &'a [Source],
     /// For a LEFT JOIN, its ON conditions.
     left_on: &'a [Option<Vec<Condition>>],
     /// WHERE and the ON of all other joins; these mean the same thing.
@@ -149,15 +207,28 @@ pub fn plan(
         let conditions = left_on[i].as_deref().unwrap_or(filter);
         let own = conditions.iter().filter(|c| c.tables == 1 << i);
         let own: Vec<Bound> = own.map(|c| c.bound.clone()).collect();
-        infos.push(table_info(pager, source, &own, sources.len() > 1)?);
+        infos.push(match &source.kind {
+            SourceKind::Table(table) => {
+                table_info(pager, table, source.offset, &own, sources.len() > 1)?
+            }
+            SourceKind::Query { query, .. } => {
+                let total = query.estimate(pager)?;
+                Info {
+                    access: Access::Scan,
+                    access_cost: total,
+                    total,
+                    rows: total * own.iter().map(guess).product::<f64>(),
+                    rows_per_value: Vec::new(),
+                }
+            }
+        });
     }
-    let columns = sources.iter().flat_map(|s| &s.table.columns);
     let planner = Planner {
         sources,
         left_on,
         filter,
         infos,
-        types: columns.map(|c| c.data_type).collect(),
+        types: sources.iter().flat_map(Source::types).collect(),
     };
 
     // A LEFT JOIN depends on what comes before it, so keep the written order.
@@ -173,17 +244,18 @@ pub fn plan(
 }
 
 /// The best way to read a single table, for UPDATE and DELETE.
-pub fn plan_access(pager: &mut Pager, source: &Source, filter: &[Bound]) -> Result<Access> {
-    Ok(table_info(pager, source, filter, false)?.access)
+pub fn plan_access(pager: &mut Pager, table: &Table, filter: &[Bound]) -> Result<Access> {
+    Ok(table_info(pager, table, 0, filter, false)?.access)
 }
 
+/// `offset` is where the table's columns start in the long row.
 fn table_info(
     pager: &mut Pager,
-    source: &Source,
+    table: &Table,
+    offset: usize,
     conditions: &[Bound],
     for_join: bool,
 ) -> Result<Info> {
-    let table = source.table;
     let total = btree::estimate_count(pager, table.root)?;
     let mut info = Info {
         access: Access::Scan,
@@ -199,7 +271,7 @@ fn table_info(
             info.rows_per_value.push(average);
         }
         let data_type = table.columns[index.column].data_type;
-        let column = source.offset + index.column;
+        let column = offset + index.column;
         if known_columns.contains(&column) {
             continue; // a second index on the same column
         }
@@ -219,7 +291,7 @@ fn table_info(
     }
     for condition in conditions {
         let known = known_columns.iter().any(|column| {
-            let data_type = table.columns[column - source.offset].data_type;
+            let data_type = table.columns[column - offset].data_type;
             part_ranges(condition, *column, data_type).is_some()
         });
         if !known {
@@ -231,7 +303,9 @@ fn table_info(
 
 fn guess(condition: &Bound) -> f64 {
     match condition {
-        Bound::Compare(_, CompareOp::Eq, _) | Bound::In { negated: false, .. } => GUESS_EQUAL,
+        Bound::Compare(_, CompareOp::Eq, _)
+        | Bound::In { negated: false, .. }
+        | Bound::InQuery { negated: false, .. } => GUESS_EQUAL,
         _ => GUESS_OTHER,
     }
 }
@@ -345,8 +419,8 @@ impl Planner<'_> {
         let mut cost = info.access_cost + HASH_COST * info.rows + outer * tries;
         let mut lookup = None;
         for (index, per_value) in info.rows_per_value.iter().enumerate() {
-            let column = source.table.indexes[index].column;
-            let expected = source.table.columns[column].data_type;
+            let column = source.indexes()[index].column;
+            let expected = self.types[source.offset + column];
             let key = keys.iter().find(|(c, value)| {
                 let actual = value.data_type(&self.types);
                 *c == column && actual.is_some_and(|actual| actual.widens_to(expected))
@@ -415,7 +489,7 @@ impl Planner<'_> {
             let sources = self.sources.iter().zip(&self.infos);
             for (source, info) in sources.filter(|(s, _)| s.range().contains(&column)) {
                 smallest = smallest.min(info.total);
-                let indexes = source.table.indexes.iter().zip(&info.rows_per_value);
+                let indexes = source.indexes().iter().zip(&info.rows_per_value);
                 for (index, per_value) in indexes {
                     if source.offset + index.column == column {
                         let distinct = info.total / per_value.max(1.0);
@@ -428,15 +502,17 @@ impl Planner<'_> {
     }
 }
 
-/// Describes the plan for EXPLAIN, one line per step.
+/// Describes the plan for EXPLAIN, with one line for each step.
 pub fn describe(steps: &[Step], sources: &[Source]) -> Vec<String> {
     let mut lines = Vec::new();
     for step in steps {
         let source = &sources[step.source];
-        let index_name = |i: &usize| &source.table.indexes[*i].name;
+        let index_name = |i: &usize| &source.indexes()[*i].name;
         let read = |access: &Access| match access {
+            Access::Scan if source.table().is_none() => "the query below".to_string(),
             Access::Scan => "full scan".to_string(),
             Access::Index(i, _) => format!("index {}", index_name(i)),
+            Access::Rows(_) => "known rows".to_string(),
         };
         let how = match &step.method {
             Method::Read(access) => read(access),
@@ -496,6 +572,13 @@ fn range(lower: Vec<u8>, upper: Vec<u8>) -> Vec<KeyRange> {
     }
 }
 
+fn single_keys(mut keys: Vec<Vec<u8>>) -> Vec<KeyRange> {
+    keys.sort_unstable();
+    keys.dedup();
+    let ranges = keys.into_iter().flat_map(|key| range(key.clone(), key));
+    ranges.collect()
+}
+
 fn part_ranges(part: &Bound, column: usize, data_type: DataType) -> Option<Vec<KeyRange>> {
     let is_column = |bound: &Bound| matches!(bound, Bound::Column(c) if *c == column);
     let (op, value) = match part {
@@ -516,10 +599,25 @@ fn part_ranges(part: &Bound, column: usize, data_type: DataType) -> Option<Vec<K
                     _ => return None,
                 }
             }
-            keys.sort_unstable();
-            keys.dedup();
-            let ranges = keys.into_iter().flat_map(|key| range(key.clone(), key));
-            return Some(ranges.collect());
+            return Some(single_keys(keys));
+        }
+        Bound::InQuery {
+            expr,
+            query,
+            negated: false,
+            ..
+        } if is_column(expr) => {
+            let found = query.known()?;
+            if found.rows.len() > MAX_LIST {
+                return None;
+            }
+            let mut keys = Vec::new();
+            for row in &found.rows {
+                if row[0] != Value::Null {
+                    keys.push(column_key(&row[0], data_type)?);
+                }
+            }
+            return Some(single_keys(keys));
         }
         Bound::Between {
             expr,

@@ -12,6 +12,8 @@ pub enum Error {
     NotUnique(String),
     /// A row would have NULL in a NOT NULL column.
     IsNull(String),
+    /// A row would refer to one that does not exist.
+    ForeignKey(String),
     /// The database file is damaged or is not a gzSQL file.
     Corrupt(String),
     Io(io::Error),
@@ -25,7 +27,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Syntax(m) => write!(f, "syntax error: {m}"),
-            Error::Query(m) | Error::NotUnique(m) | Error::IsNull(m) => write!(f, "error: {m}"),
+            Error::Query(m) | Error::NotUnique(m) | Error::IsNull(m) | Error::ForeignKey(m) => {
+                write!(f, "error: {m}")
+            }
             Error::Corrupt(m) => write!(f, "corrupt database: {m}"),
             Error::Io(e) => write!(f, "I/O error: {e}"),
             Error::Busy => f.write_str("another connection has a transaction open; try again"),

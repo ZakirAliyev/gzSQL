@@ -38,9 +38,11 @@ pub enum Token {
     GtEq,
 }
 
-pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
+/// Also tells at which character each token begins.
+pub fn tokenize(sql: &str) -> Result<(Vec<Token>, Vec<usize>)> {
     let chars: Vec<char> = sql.chars().collect();
     let mut tokens = Vec::new();
+    let mut starts = Vec::new();
     let mut i = 0;
 
     while i < chars.len() {
@@ -114,9 +116,10 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
             (c, _) => return Err(Error::Syntax(format!("unexpected character '{c}'"))),
         };
         tokens.push(token);
+        starts.push(i);
         i += len;
     }
-    Ok(tokens)
+    Ok((tokens, starts))
 }
 
 fn is_word_char(c: char) -> bool {
@@ -198,7 +201,8 @@ mod tests {
 
     #[test]
     fn reads_numbers_strings_and_operators() {
-        let tokens = tokenize("a>=1.5e-2 <> 'it''s' -- note\n, \"Ad\"").unwrap();
+        let (tokens, starts) = tokenize("a>=1.5e-2 <> 'it''s' -- note\n, \"Ad\"").unwrap();
+        assert_eq!(starts, vec![0, 1, 3, 10, 13, 29, 31]);
         assert_eq!(
             tokens,
             vec![

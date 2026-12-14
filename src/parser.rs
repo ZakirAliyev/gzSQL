@@ -2,10 +2,11 @@
 //! precedence comes from which function calls which (OR -> AND -> NOT -> compare -> + - -> * /).
 
 use crate::ast::{
-    AggregateFunction, ColumnDef, ColumnName, CompareOp, DefaultDef, Expr, IndexKind, Join, MathOp,
-    OrderBy, Select, SelectItem, SelectList, Statement, Suffix, TableChange, TableName,
+    AggregateFunction, ColumnDef, ColumnName, CompareOp, DefaultDef, Edge, Expr, Frame, From,
+    IndexKind, Join, MathOp, NewRows, OnDelete, OrderBy, Query, QueryBody, Reference, Select,
+    SelectItem, SetOp, Statement, Suffix, TableChange, TableName, Window, WindowFunction, With,
 };
-use crate::datetime::{self, Part};
+use crate::datetime::Part;
 use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::functions::Function;
@@ -14,6 +15,8 @@ use crate::value::{DataType, DecimalSize, Value};
 
 /// Deeper nesting is refused, since each level uses call stack.
 const MAX_DEPTH: usize = 200;
+/// The same for queries inside queries, which use more of it.
+pub const MAX_QUERIES: usize = 50;
 
 const RESERVED: &[&str] = &[
     "and",
@@ -40,7 +43,17 @@ const RESERVED: &[&str] = &[
 /// Words that may follow a table in FROM, so they are not read as its alias.
 /// They are not reserved: a column may still be called `order`.
 const AFTER_TABLE: &[&str] = &[
-    "group", "having", "inner", "join", "left", "limit", "on", "order",
+    "except",
+    "group",
+    "having",
+    "inner",
+    "intersect",
+    "join",
+    "left",
+    "limit",
+    "on",
+    "order",
+    "union",
 ];
 
 /// Parses one statement. `None` when the text is only spaces or comments.
@@ -51,36 +64,59 @@ pub fn parse(sql: &str) -> Result<Option<Statement>> {
 /// The same for a statement with `$1`, `$2` and so on. With `None` they stay
 /// parameters, which is enough to check and describe the statement.
 pub fn parse_with(sql: &str, parameters: Option<&[Value]>) -> Result<Option<Statement>> {
-    let mut parser = Parser {
-        tokens: tokenize(sql)?,
-        parameters,
-        now: datetime::now(),
-        in_default: false,
-        pos: 0,
-        depth: 0,
-    };
+    let mut parser = Parser::new(sql, parameters)?;
     if matches!(parser.peek(), None | Some(Token::Semicolon)) && parser.tokens.len() <= 1 {
         return Ok(None);
     }
     let statement = parser.statement()?;
-    parser.eat(&Token::Semicolon);
-    match parser.peek() {
-        None => Ok(Some(statement)),
-        Some(_) => Err(parser.unexpected("end of statement")),
-    }
+    parser.end()?;
+    Ok(Some(statement))
+}
+
+/// Parses the stored query of a view.
+pub fn parse_query(sql: &str) -> Result<Query> {
+    let mut parser = Parser::new(sql, None)?;
+    let query = parser.query()?;
+    parser.end()?;
+    Ok(query)
 }
 
 struct Parser<'a> {
+    sql: &'a str,
     tokens: Vec<Token>,
+    /// At which character each token begins.
+    starts: Vec<usize>,
     parameters: Option<&'a [Value]>,
-    /// NOW() is the same everywhere in a statement.
-    now: i64,
     in_default: bool,
     pos: usize,
     depth: usize,
+    /// How many queries are open around this place.
+    queries: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(sql: &'a str, parameters: Option<&'a [Value]>) -> Result<Parser<'a>> {
+        let (tokens, starts) = tokenize(sql)?;
+        Ok(Parser {
+            sql,
+            tokens,
+            starts,
+            parameters,
+            in_default: false,
+            pos: 0,
+            depth: 0,
+            queries: 0,
+        })
+    }
+
+    fn end(&mut self) -> Result<()> {
+        self.eat(&Token::Semicolon);
+        match self.peek() {
+            None => Ok(()),
+            Some(_) => Err(self.unexpected("end of statement")),
+        }
+    }
+
     fn statement(&mut self) -> Result<Statement> {
         if self.eat_word("create") {
             if self.eat_word("table") {
@@ -90,8 +126,10 @@ impl Parser<'_> {
                 self.create_index(true)
             } else if self.eat_word("index") {
                 self.create_index(false)
+            } else if self.eat_word("view") {
+                self.create_view()
             } else {
-                Err(self.unexpected("TABLE or INDEX"))
+                Err(self.unexpected("TABLE, INDEX or VIEW"))
             }
         } else if self.eat_word("drop") {
             self.drop()
@@ -99,11 +137,13 @@ impl Parser<'_> {
             self.alter_table()
         } else if self.eat_word("insert") {
             self.insert()
-        } else if self.eat_word("select") {
-            self.select().map(Statement::Select)
+        } else if self.peek_word(0, "select")
+            || self.peek_word(0, "with")
+            || self.peek() == Some(&Token::LParen)
+        {
+            self.query().map(Statement::Select)
         } else if self.eat_word("explain") {
-            self.expect_word("select")?;
-            self.select().map(Statement::Explain)
+            self.query().map(Statement::Explain)
         } else if self.eat_word("update") {
             self.update()
         } else if self.eat_word("delete") {
@@ -134,13 +174,72 @@ impl Parser<'_> {
         let if_not_exists = self.if_not_exists()?;
         let name = self.name()?;
         self.expect(Token::LParen, "(")?;
-        let columns = self.comma_list(Self::column_def)?;
+        let mut columns: Vec<ColumnDef> = Vec::new();
+        loop {
+            // FOREIGN KEY may stand on its own, after its column.
+            if self.peek_word(0, "foreign") && self.peek_word(1, "key") {
+                self.pos += 2;
+                self.expect(Token::LParen, "(")?;
+                let name = self.name()?;
+                self.expect(Token::RParen, ")")?;
+                self.expect_word("references")?;
+                let reference = self.reference()?;
+                let column = columns.iter_mut().find(|c| c.name == name);
+                let column = column.ok_or_else(|| {
+                    Error::Syntax(format!("no column \"{name}\" before its FOREIGN KEY"))
+                })?;
+                if column.references.replace(reference).is_some() {
+                    return Err(Error::Syntax(format!(
+                        "column \"{name}\" has two foreign keys"
+                    )));
+                }
+            } else {
+                columns.push(self.column_def()?);
+            }
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
         self.expect(Token::RParen, ")")?;
         Ok(Statement::CreateTable {
             name,
             columns,
             if_not_exists,
         })
+    }
+
+    fn create_view(&mut self) -> Result<Statement> {
+        let if_not_exists = self.if_not_exists()?;
+        let name = self.name()?;
+        let columns = self.column_names()?;
+        self.expect_word("as")?;
+        let start = self.pos;
+        self.query()?;
+        let uses_parameter = |t: &Token| matches!(t, Token::Parameter(_));
+        if self.tokens[start..self.pos].iter().any(uses_parameter) {
+            return Err(Error::Syntax("a view cannot have parameters".into()));
+        }
+        let skipped = self.sql.chars().skip(self.starts[start]);
+        let sql: String = match self.starts.get(self.pos) {
+            None => skipped.collect(),
+            Some(end) => skipped.take(end - self.starts[start]).collect(),
+        };
+        Ok(Statement::CreateView {
+            name,
+            columns,
+            sql: sql.trim_end().to_string(),
+            if_not_exists,
+        })
+    }
+
+    /// Reads `(a, b)`, if it is there.
+    fn column_names(&mut self) -> Result<Option<Vec<String>>> {
+        if !self.eat(&Token::LParen) {
+            return Ok(None);
+        }
+        let names = self.comma_list(Self::name)?;
+        self.expect(Token::RParen, ")")?;
+        Ok(Some(names))
     }
 
     fn if_not_exists(&mut self) -> Result<bool> {
@@ -185,6 +284,7 @@ impl Parser<'_> {
             default: None,
             serial,
             key: IndexKind::Plain,
+            references: None,
         };
         loop {
             if self.eat_word("not") {
@@ -200,10 +300,56 @@ impl Parser<'_> {
                 }
             } else if !serial && column.default.is_none() && self.eat_word("default") {
                 column.default = Some(self.default_value()?);
+            } else if column.references.is_none() && self.eat_word("references") {
+                column.references = Some(self.reference()?);
             } else {
                 return Ok(column);
             }
         }
+    }
+
+    /// Reads the rest of `REFERENCES table [(column)] [ON DELETE ...]`.
+    fn reference(&mut self) -> Result<Reference> {
+        let table = self.name()?;
+        let column = if self.eat(&Token::LParen) {
+            let name = self.name()?;
+            self.expect(Token::RParen, ")")?;
+            Some(name)
+        } else {
+            None
+        };
+        let mut on_delete = OnDelete::Refuse;
+        while self.eat_word("on") {
+            let is_delete = self.eat_word("delete");
+            if !is_delete {
+                self.expect_word("update")?;
+            }
+            let action = if self.eat_word("cascade") {
+                OnDelete::Cascade
+            } else if self.eat_word("set") {
+                self.expect_word("null")?;
+                OnDelete::SetNull
+            } else if self.eat_word("restrict") {
+                OnDelete::Refuse
+            } else if self.eat_word("no") {
+                self.expect_word("action")?;
+                OnDelete::Refuse
+            } else {
+                return Err(self.unexpected("CASCADE, SET NULL, RESTRICT or NO ACTION"));
+            };
+            if is_delete {
+                on_delete = action;
+            } else if action != OnDelete::Refuse {
+                return Err(Error::Syntax(
+                    "ON UPDATE can only be RESTRICT or NO ACTION".into(),
+                ));
+            }
+        }
+        Ok(Reference {
+            table,
+            column,
+            on_delete,
+        })
     }
 
     fn default_value(&mut self) -> Result<DefaultDef> {
@@ -218,17 +364,17 @@ impl Parser<'_> {
     }
 
     /// Reads `NOW()`, `CURRENT_TIMESTAMP` or `CURRENT_DATE`.
-    fn now(&mut self) -> Result<Option<Value>> {
+    fn now(&mut self) -> Result<Option<Expr>> {
         let is_now = self.peek_word(0, "now")
             && self.tokens.get(self.pos + 1) == Some(&Token::LParen)
             && self.tokens.get(self.pos + 2) == Some(&Token::RParen);
         let value = if is_now {
             self.pos += 2;
-            Value::Timestamp(self.now)
+            Expr::Now
         } else if self.peek_word(0, "current_timestamp") {
-            Value::Timestamp(self.now)
+            Expr::Now
         } else if self.peek_word(0, "current_date") {
-            Value::Date(datetime::date_of(self.now))
+            Expr::Today
         } else {
             return Ok(None);
         };
@@ -251,8 +397,12 @@ impl Parser<'_> {
             let if_exists = self.if_exists()?;
             let name = self.name()?;
             Ok(Statement::DropIndex { name, if_exists })
+        } else if self.eat_word("view") {
+            let if_exists = self.if_exists()?;
+            let name = self.name()?;
+            Ok(Statement::DropView { name, if_exists })
         } else {
-            Err(self.unexpected("TABLE or INDEX"))
+            Err(self.unexpected("TABLE, INDEX or VIEW"))
         }
     }
 
@@ -301,26 +451,30 @@ impl Parser<'_> {
     fn insert(&mut self) -> Result<Statement> {
         self.expect_word("into")?;
         let table = self.name()?;
-        let columns = if self.eat(&Token::LParen) {
-            let names = self.comma_list(Self::name)?;
-            self.expect(Token::RParen, ")")?;
-            Some(names)
-        } else {
+        // `INSERT INTO t (SELECT ...)` has no list of columns.
+        let columns = if self.is_query(1) {
             None
+        } else {
+            self.column_names()?
         };
-        self.expect_word("values")?;
-        let rows = self.comma_list(|p| {
-            p.expect(Token::LParen, "(")?;
-            let row = p.comma_list(|p| {
-                if p.eat_word("default") {
-                    Ok(None)
-                } else {
-                    p.or_expr().map(Some)
-                }
-            })?;
-            p.expect(Token::RParen, ")")?;
-            Ok(row)
-        })?;
+        let rows = if self.eat_word("values") {
+            NewRows::Values(self.comma_list(|p| {
+                p.expect(Token::LParen, "(")?;
+                let row = p.comma_list(|p| {
+                    if p.eat_word("default") {
+                        Ok(None)
+                    } else {
+                        p.or_expr().map(Some)
+                    }
+                })?;
+                p.expect(Token::RParen, ")")?;
+                Ok(row)
+            })?)
+        } else if self.is_query(0) || self.is_query(1) {
+            NewRows::Query(self.query()?)
+        } else {
+            return Err(self.unexpected("VALUES or SELECT"));
+        };
         let returning = if self.eat_word("returning") {
             Some(self.select_list()?)
         } else {
@@ -334,33 +488,149 @@ impl Parser<'_> {
         })
     }
 
-    fn select_list(&mut self) -> Result<SelectList> {
-        if self.eat(&Token::Star) {
-            return Ok(None);
-        }
-        let items = self.comma_list(|p| {
+    fn select_list(&mut self) -> Result<Vec<SelectItem>> {
+        self.comma_list(|p| {
+            if p.eat(&Token::Star) {
+                return Ok(SelectItem::All(None));
+            }
+            let after = (p.tokens.get(p.pos + 1), p.tokens.get(p.pos + 2));
+            if after == (Some(&Token::Dot), Some(&Token::Star)) {
+                let table = p.name()?;
+                p.pos += 2;
+                return Ok(SelectItem::All(Some(table)));
+            }
             let expr = p.or_expr()?;
             let alias = if p.eat_word("as") {
                 Some(p.name()?)
             } else {
                 None
             };
-            Ok(SelectItem { expr, alias })
+            Ok(SelectItem::Expr { expr, alias })
+        })
+    }
+
+    // ---- queries ----
+
+    /// Whether a query begins `ahead` tokens after the next one.
+    fn is_query(&self, ahead: usize) -> bool {
+        // A column may be called `with`, but then no name and AS follow.
+        self.peek_word(ahead, "select")
+            || (self.peek_word(ahead, "with")
+                && (self.peek_word(ahead + 2, "as")
+                    || self.tokens.get(self.pos + ahead + 2) == Some(&Token::LParen)))
+    }
+
+    fn query(&mut self) -> Result<Query> {
+        if self.queries == MAX_QUERIES {
+            return Err(Error::Syntax("queries are nested too deeply".into()));
+        }
+        self.queries += 1;
+        let mut with = Vec::new();
+        if self.eat_word("with") {
+            if self.peek_word(0, "recursive") && !self.peek_word(1, "as") {
+                return Err(Error::Syntax("WITH RECURSIVE is not supported".into()));
+            }
+            with = self.comma_list(|p| {
+                let name = p.name()?;
+                let columns = p.column_names()?;
+                p.expect_word("as")?;
+                let query = p.query_in_parentheses()?;
+                Ok(With {
+                    name,
+                    columns,
+                    query,
+                })
+            })?;
+        }
+        let body = self.set_operations(Self::intersection, |p| {
+            if p.eat_word("union") {
+                let all = p.eat_word("all");
+                let _ = all || p.eat_word("distinct"); // the usual case
+                Some(if all { SetOp::UnionAll } else { SetOp::Union })
+            } else {
+                p.eat_word("except").then_some(SetOp::Except)
+            }
         })?;
-        Ok(Some(items))
+        let mut order_by = Vec::new();
+        if self.eat_word("order") {
+            order_by = self.order_by()?;
+        }
+        let mut limit = None;
+        let mut offset = None;
+        if self.eat_word("limit") {
+            limit = Some(self.row_count()?);
+            if self.eat_word("offset") {
+                offset = Some(self.row_count()?);
+            }
+        }
+        self.queries -= 1;
+        Ok(Query {
+            with,
+            body,
+            order_by,
+            limit,
+            offset,
+        })
+    }
+
+    fn query_in_parentheses(&mut self) -> Result<Query> {
+        self.expect(Token::LParen, "(")?;
+        let query = self.query()?;
+        self.expect(Token::RParen, ")")?;
+        Ok(query)
+    }
+
+    /// INTERSECT binds tighter than UNION and EXCEPT.
+    fn intersection(&mut self) -> Result<QueryBody> {
+        self.set_operations(Self::query_part, |p| {
+            p.eat_word("intersect").then_some(SetOp::Intersect)
+        })
+    }
+
+    /// Reads `part (operator part)*`.
+    fn set_operations(
+        &mut self,
+        part: fn(&mut Self) -> Result<QueryBody>,
+        operator: fn(&mut Self) -> Option<SetOp>,
+    ) -> Result<QueryBody> {
+        let first = part(self)?;
+        let mut rest = Vec::new();
+        while let Some(op) = operator(self) {
+            if op != SetOp::UnionAll && self.eat_word("all") {
+                return Err(Error::Syntax(format!("{} ALL is not supported", op.name())));
+            }
+            rest.push((op, part(self)?));
+        }
+        Ok(if rest.is_empty() {
+            first
+        } else {
+            QueryBody::Combined(Box::new(first), rest)
+        })
+    }
+
+    fn query_part(&mut self) -> Result<QueryBody> {
+        if self.peek() == Some(&Token::LParen) {
+            let query = self.query_in_parentheses()?;
+            let is_plain =
+                query.with.is_empty() && query.order_by.is_empty() && query.limit.is_none();
+            return Ok(if is_plain {
+                query.body
+            } else {
+                QueryBody::Query(Box::new(query))
+            });
+        }
+        self.expect_word("select")?;
+        Ok(QueryBody::Select(Box::new(self.select()?)))
     }
 
     fn select(&mut self) -> Result<Select> {
         let distinct = self.eat_word("distinct");
         let columns = self.select_list()?;
         // Programs send `SELECT 1` to see if the database answers.
-        let from = if columns.is_some() && !self.eat_word("from") {
-            None
-        } else {
-            if columns.is_none() {
-                self.expect_word("from")?;
-            }
+        let from = if self.eat_word("from") {
             Some(self.table_name()?)
+        } else {
+            None
         };
         let mut joins = Vec::new();
         while from.is_some()
@@ -382,26 +652,6 @@ impl Parser<'_> {
         } else {
             None
         };
-        let mut order_by = Vec::new();
-        if self.eat_word("order") {
-            self.expect_word("by")?;
-            order_by = self.comma_list(|p| {
-                let expr = p.or_expr()?;
-                let descending = p.eat_word("desc");
-                if !descending {
-                    p.eat_word("asc");
-                }
-                Ok(OrderBy { expr, descending })
-            })?;
-        }
-        let mut limit = None;
-        let mut offset = None;
-        if self.eat_word("limit") {
-            limit = Some(self.row_count()?);
-            if self.eat_word("offset") {
-                offset = Some(self.row_count()?);
-            }
-        }
         Ok(Select {
             distinct,
             columns,
@@ -410,9 +660,19 @@ impl Parser<'_> {
             filter,
             group_by,
             having,
-            order_by,
-            limit,
-            offset,
+        })
+    }
+
+    /// Reads the list after ORDER.
+    fn order_by(&mut self) -> Result<Vec<OrderBy>> {
+        self.expect_word("by")?;
+        self.comma_list(|p| {
+            let expr = p.or_expr()?;
+            let descending = p.eat_word("desc");
+            if !descending {
+                p.eat_word("asc");
+            }
+            Ok(OrderBy { expr, descending })
         })
     }
 
@@ -432,6 +692,15 @@ impl Parser<'_> {
     }
 
     fn table_name(&mut self) -> Result<TableName> {
+        if self.peek() == Some(&Token::LParen) {
+            let query = Box::new(self.query_in_parentheses()?);
+            self.eat_word("as");
+            let alias = self.name().map_err(|_| {
+                Error::Syntax("a query in FROM needs a name: (SELECT ...) AS name".into())
+            })?;
+            let table = From::Query(query);
+            return Ok(TableName { table, alias });
+        }
         let table = self.name()?;
         let has_alias = self.eat_word("as")
             || match self.peek() {
@@ -444,6 +713,7 @@ impl Parser<'_> {
         } else {
             table.clone()
         };
+        let table = From::Name(table);
         Ok(TableName { table, alias })
     }
 
@@ -551,6 +821,14 @@ impl Parser<'_> {
             });
         }
         if self.eat_word("in") {
+            if self.peek() == Some(&Token::LParen) && self.is_query(1) {
+                let query = Box::new(self.query_in_parentheses()?);
+                return Ok(Expr::InQuery {
+                    expr,
+                    query,
+                    negated,
+                });
+            }
             self.expect(Token::LParen, "(")?;
             let list = self.comma_list(|p| p.nested(Self::or_expr))?;
             self.expect(Token::RParen, ")")?;
@@ -685,6 +963,9 @@ impl Parser<'_> {
     }
 
     fn operand(&mut self) -> Result<Expr> {
+        if self.peek() == Some(&Token::LParen) && self.is_query(1) {
+            return Ok(Expr::Query(Box::new(self.query_in_parentheses()?)));
+        }
         if self.eat(&Token::LParen) {
             let inner = self.nested(Self::or_expr)?;
             self.expect(Token::RParen, ")")?;
@@ -705,7 +986,7 @@ impl Parser<'_> {
             return self.case();
         }
         if let Some(now) = self.now()? {
-            return Ok(Expr::Literal(now));
+            return Ok(now);
         }
         // `- x`; the sign of a number belongs to the number.
         let next = self.tokens.get(self.pos + 1);
@@ -758,6 +1039,15 @@ impl Parser<'_> {
         if let Some(function) = aggregate {
             return self.aggregate(function);
         }
+        if let Some(function) = WindowFunction::parse(name) {
+            let values = self.values()?;
+            return self.window(function, values);
+        }
+        if name == "exists" && self.is_query(0) {
+            let query = Box::new(self.query()?);
+            self.expect(Token::RParen, ")")?;
+            return Ok(Expr::Exists(query));
+        }
         if name == "cast" {
             let value = self.nested(Self::or_expr)?;
             self.expect_word("as")?;
@@ -781,13 +1071,84 @@ impl Parser<'_> {
         let Some(function) = Function::parse(name) else {
             return Err(Error::Syntax(format!("no function \"{name}\"")));
         };
+        Ok(Expr::Call(function, self.values()?))
+    }
+
+    /// Reads the values of a function and the `)` behind them.
+    fn values(&mut self) -> Result<Vec<Expr>> {
         let values = if self.peek() == Some(&Token::RParen) {
             Vec::new()
         } else {
             self.comma_list(|p| p.nested(Self::or_expr))?
         };
         self.expect(Token::RParen, ")")?;
-        Ok(Expr::Call(function, values))
+        Ok(values)
+    }
+
+    /// Reads `OVER (...)`.
+    fn window(&mut self, function: WindowFunction, values: Vec<Expr>) -> Result<Expr> {
+        self.expect_word("over")?;
+        self.expect(Token::LParen, "(")?;
+        let mut partition_by = Vec::new();
+        if self.eat_word("partition") {
+            self.expect_word("by")?;
+            partition_by = self.comma_list(|p| p.nested(Self::or_expr))?;
+        }
+        let mut order_by = Vec::new();
+        if self.eat_word("order") {
+            order_by = self.nested(Self::order_by)?;
+        }
+        let frame = if self.eat_word("rows") {
+            let frame = if self.eat_word("between") {
+                let start = self.edge()?;
+                self.expect_word("and")?;
+                let end = self.edge()?;
+                Frame { start, end }
+            } else {
+                let start = self.edge()?;
+                let end = Edge::Row(0);
+                Frame { start, end }
+            };
+            if frame.start == Edge::Last || frame.end == Edge::First {
+                return Err(Error::Syntax("ROWS must begin before it ends".into()));
+            }
+            Some(frame)
+        } else if self.peek_word(0, "range") || self.peek_word(0, "groups") {
+            return Err(Error::Syntax("a window can only count ROWS".into()));
+        } else {
+            None
+        };
+        self.expect(Token::RParen, ")")?;
+        Ok(Expr::Window(Box::new(Window {
+            function,
+            values,
+            partition_by,
+            order_by,
+            frame,
+        })))
+    }
+
+    /// Reads `UNBOUNDED PRECEDING`, `3 PRECEDING`, `CURRENT ROW` and so on.
+    fn edge(&mut self) -> Result<Edge> {
+        if self.eat_word("current") {
+            self.expect_word("row")?;
+            return Ok(Edge::Row(0));
+        }
+        let count = if self.eat_word("unbounded") {
+            None
+        } else {
+            Some(self.small_number("a number of rows")?)
+        };
+        let before = self.eat_word("preceding");
+        if !before {
+            self.expect_word("following")?;
+        }
+        Ok(match count {
+            None if before => Edge::First,
+            None => Edge::Last,
+            Some(n) if before => Edge::Row(-n),
+            Some(n) => Edge::Row(n),
+        })
     }
 
     fn aggregate(&mut self, function: AggregateFunction) -> Result<Expr> {
@@ -799,6 +1160,13 @@ impl Parser<'_> {
             Some(Box::new(self.nested(Self::or_expr)?))
         };
         self.expect(Token::RParen, ")")?;
+        if self.peek_word(0, "over") {
+            if distinct {
+                return Err(Error::Syntax("DISTINCT cannot be used with OVER".into()));
+            }
+            let values = argument.into_iter().map(|value| *value).collect();
+            return self.window(WindowFunction::Aggregate(function), values);
+        }
         Ok(Expr::Aggregate {
             function,
             distinct,
@@ -849,9 +1217,9 @@ impl Parser<'_> {
         if data_type != DataType::Decimal || !self.eat(&Token::LParen) {
             return Ok((data_type, None));
         }
-        let precision = self.small_number()?;
+        let precision = self.small_number("a number of digits")?;
         let scale = if self.eat(&Token::Comma) {
-            self.small_number()?
+            self.small_number("a number of digits")?
         } else {
             0
         };
@@ -864,12 +1232,12 @@ impl Parser<'_> {
         Ok((data_type, Some(size)))
     }
 
-    fn small_number(&mut self) -> Result<i64> {
+    fn small_number(&mut self, what: &str) -> Result<i64> {
         let number = match self.peek() {
             Some(Token::Number(digits)) => digits.parse().ok(),
             _ => None,
         };
-        let number = number.ok_or_else(|| self.unexpected("a number of digits"))?;
+        let number = number.ok_or_else(|| self.unexpected(what))?;
         self.pos += 1;
         Ok(number)
     }
@@ -895,14 +1263,14 @@ impl Parser<'_> {
         Ok(items)
     }
 
-    fn nested(&mut self, rule: fn(&mut Self) -> Result<Expr>) -> Result<Expr> {
+    fn nested<T>(&mut self, rule: fn(&mut Self) -> Result<T>) -> Result<T> {
         if self.depth == MAX_DEPTH {
             return Err(Error::Syntax("the condition is nested too deeply".into()));
         }
         self.depth += 1;
-        let expr = rule(self);
+        let result = rule(self);
         self.depth -= 1;
-        expr
+        result
     }
 
     fn peek(&self) -> Option<&Token> {
@@ -996,7 +1364,10 @@ mod tests {
 
     fn filter(condition: &str) -> Expr {
         match parse(&format!("SELECT * FROM t WHERE {condition}")) {
-            Ok(Some(Statement::Select(select))) => select.filter.unwrap(),
+            Ok(Some(Statement::Select(Query {
+                body: QueryBody::Select(select),
+                ..
+            }))) => select.filter.unwrap(),
             other => panic!("{other:?}"),
         }
     }
@@ -1089,6 +1460,7 @@ mod tests {
         );
         // New keywords did not become forbidden names.
         parsed("SELECT order, left, count FROM limit WHERE join = 1 GROUP BY group ORDER BY order");
+        parsed("SELECT with, union, exists, over, rows, view FROM rank WHERE partition = except");
     }
 
     #[test]
@@ -1178,6 +1550,31 @@ mod tests {
             "SELECT a b FROM t",
             "SELECT * FROM t WHERE",
             "SELECT * FROM t; SELECT * FROM t",
+            "SELECT (SELECT 1",
+            "SELECT a IN (SELECT 1, ) FROM t",
+            "SELECT EXISTS (1)",
+            "SELECT 1 UNION",
+            "SELECT 1 UNION ALL ORDER BY 1",
+            "SELECT 1 ORDER BY 1 UNION SELECT 2",
+            "(SELECT 1",
+            "WITH a SELECT 1",
+            "WITH a AS SELECT 1 SELECT 1",
+            "WITH a AS (DELETE FROM t) SELECT 1",
+            "WITH a () AS (SELECT 1) SELECT 1",
+            "CREATE VIEW v",
+            "CREATE VIEW v AS DELETE FROM t",
+            "CREATE UNIQUE VIEW v AS SELECT 1",
+            "CREATE TABLE t (a INT REFERENCES)",
+            "CREATE TABLE t (a INT REFERENCES b ON DELETE)",
+            "CREATE TABLE t (a INT REFERENCES b ON DELETE SET DEFAULT)",
+            "CREATE TABLE t (a INT, FOREIGN KEY (a, a) REFERENCES b)",
+            "CREATE TABLE t (a INT, FOREIGN KEY (a))",
+            "SELECT SUM(a) OVER FROM t",
+            "SELECT SUM(a) OVER (PARTITION a) FROM t",
+            "SELECT SUM(a) OVER (ROWS BETWEEN 1 PRECEDING) FROM t",
+            "SELECT SUM(a) OVER (ROWS UNBOUNDED FOLLOWING) FROM t",
+            "SELECT SUM(a) OVER (ROWS -1 PRECEDING) FROM t",
+            "SELECT UPPER(a) OVER () FROM t",
         ] {
             assert!(parse(sql).is_err(), "{sql}");
         }
@@ -1198,10 +1595,17 @@ mod tests {
             "CAST(",
             "- ",
             "EXTRACT(YEAR FROM ",
+            "(SELECT ",
+            "EXISTS (SELECT ",
+            "a IN (SELECT ",
+            "(SELECT 1 FROM (SELECT ",
+            "(WITH a AS (SELECT ",
+            "SUM(a) OVER (ORDER BY ",
         ] {
             let sql = format!("SELECT * FROM t WHERE {} a", part.repeat(100_000));
             assert!(parse(&sql).is_err());
         }
+        assert!(parse(&"(".repeat(100_000)).is_err());
         // A long flat expression is not nested, so it is fine.
         for part in ["+ a", "|| a", "::int", "-> 1"] {
             let sql = format!("SELECT * FROM t WHERE a {} = 1", part.repeat(100_000));

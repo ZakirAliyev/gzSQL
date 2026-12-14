@@ -1,8 +1,8 @@
 //! Turns rows, index keys and table descriptions into bytes and back.
 
-use crate::ast::{Column, Default, IndexKind};
+use crate::ast::{Column, Default, IndexKind, OnDelete};
+use crate::catalog::{ForeignKey, Index, StoredView, Table};
 use crate::decimal::Decimal;
-use crate::engine::{Index, Table};
 use crate::error::{Error, Result};
 use crate::value::{DataType, DecimalSize, Value};
 
@@ -220,10 +220,55 @@ pub fn encode_table(name: &str, table: &Table) -> Vec<u8> {
         let size = column.size.map_or([0, 0], |s| [s.precision, s.scale]);
         out.extend(size);
     }
+    // And this in version 0.9.
+    put_len(&mut out, table.foreign_keys.len());
+    for key in &table.foreign_keys {
+        put_len(&mut out, key.column);
+        out.extend(key.parent.to_le_bytes());
+        put_len(&mut out, key.parent_column);
+        out.push(match key.on_delete {
+            OnDelete::Refuse => 0,
+            OnDelete::Cascade => 1,
+            OnDelete::SetNull => 2,
+        });
+    }
     out
 }
 
-pub fn decode_table(id: u64, bytes: &[u8]) -> Result<(String, Table)> {
+/// Stands where a table has the length of its name.
+const VIEW_MARK: u32 = u32::MAX;
+
+pub fn encode_view(name: &str, view: &StoredView) -> Vec<u8> {
+    let mut out = VIEW_MARK.to_le_bytes().to_vec();
+    put_text(&mut out, name);
+    put_text(&mut out, &view.sql);
+    let columns = view.columns.as_deref().unwrap_or(&[]); // a list is never empty
+    put_len(&mut out, columns.len());
+    columns.iter().for_each(|name| put_text(&mut out, name));
+    out
+}
+
+/// What the catalog holds, with its name.
+pub enum Stored {
+    Table(String, Table),
+    View(String, StoredView),
+}
+
+pub fn decode_stored(id: u64, bytes: &[u8]) -> Result<Stored> {
+    let Some(rest) = bytes.strip_prefix(&VIEW_MARK.to_le_bytes()) else {
+        let (name, table) = decode_table(id, bytes)?;
+        return Ok(Stored::Table(name, table));
+    };
+    let mut r = Reader { rest };
+    let name = r.text()?;
+    let sql = r.text()?;
+    let columns = r.list(Reader::text)?;
+    r.finish()?;
+    let columns = (!columns.is_empty()).then_some(columns);
+    Ok(Stored::View(name, StoredView { id, columns, sql }))
+}
+
+fn decode_table(id: u64, bytes: &[u8]) -> Result<(String, Table)> {
     let mut r = Reader { rest: bytes };
     let name = r.text()?;
     let root = r.u32()?;
@@ -283,14 +328,33 @@ pub fn decode_table(id: u64, bytes: &[u8]) -> Result<(String, Table)> {
             column.size = DecimalSize::new(precision.into(), scale.into()); // 0 is none
         }
     }
+    let mut foreign_keys = Vec::new();
+    if !r.rest.is_empty() {
+        foreign_keys = r.list(|r| {
+            Ok(ForeignKey {
+                column: r.u32()? as usize,
+                parent: u64::from_le_bytes(r.array()?),
+                parent_column: r.u32()? as usize,
+                on_delete: match r.byte()? {
+                    0 => OnDelete::Refuse,
+                    1 => OnDelete::Cascade,
+                    2 => OnDelete::SetNull,
+                    _ => return Err(bad_record()),
+                },
+            })
+        })?;
+    }
     r.finish()?;
-    if indexes.iter().any(|i| i.column >= columns.len()) {
+    let keys = foreign_keys.iter().map(|key| key.column);
+    let mut used = indexes.iter().map(|i| i.column).chain(keys);
+    if used.any(|column| column >= columns.len()) {
         return Err(bad_record());
     }
     let table = Table {
         id,
         columns,
         indexes,
+        foreign_keys,
         root,
         next_row,
         last_serial,
@@ -424,6 +488,12 @@ mod tests {
                 kind: IndexKind::Primary,
                 root: 3,
             }],
+            foreign_keys: vec![ForeignKey {
+                column: 1,
+                parent: 5,
+                parent_column: 2,
+                on_delete: OnDelete::Cascade,
+            }],
             root: 9,
             next_row: 10,
             last_serial: 11,
@@ -431,6 +501,22 @@ mod tests {
         let (name, decoded) = decode_table(7, &encode_table("t", &table)).unwrap();
         assert_eq!(name, "t");
         assert_eq!(format!("{decoded:?}"), format!("{table:?}"));
+    }
+
+    #[test]
+    fn a_view_survives_encoding() {
+        for columns in [None, Some(vec!["a".to_string(), "ə".into()])] {
+            let sql = "SELECT 1, 2".into();
+            let view = StoredView {
+                id: 3,
+                columns,
+                sql,
+            };
+            let Ok(Stored::View(name, decoded)) = decode_stored(3, &encode_view("v", &view)) else {
+                panic!("not a view")
+            };
+            assert_eq!((name.as_str(), decoded), ("v", view));
+        }
     }
 
     #[test]

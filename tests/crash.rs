@@ -130,6 +130,18 @@ fn steps() -> Vec<Vec<String>> {
         ]),
         step(&["DELETE FROM t"]),
         step(&[&insert(7, 200)]),
+        step(&[
+            "BEGIN",
+            "CREATE TABLE parent (id INT PRIMARY KEY)",
+            "CREATE TABLE child (p INT REFERENCES parent ON DELETE CASCADE)",
+            "CREATE VIEW v AS SELECT COUNT(*) AS n FROM child",
+            "INSERT INTO parent VALUES (1), (2), (3)",
+            "COMMIT",
+        ]),
+        step(&["INSERT INTO child SELECT id FROM parent"]),
+        // One statement that changes two tables.
+        step(&["DELETE FROM parent WHERE id < 3"]),
+        step(&["DROP VIEW v"]),
     ]
 }
 
@@ -148,8 +160,12 @@ fn run(db: &mut Database, step: &[String]) -> Result<(), Error> {
 fn dump(db: &mut Database) -> Vec<String> {
     db.check().unwrap();
     let mut lines = Vec::new();
+    for (name, view) in db.views() {
+        lines.push(format!("{name} {}", view.sql));
+    }
     for (name, table) in db.tables().clone() {
         lines.push(format!("{name} {:?}", table.columns));
+        lines.push(format!("{:?}", table.foreign_keys));
         let indexes = table.indexes.iter();
         lines.extend(indexes.map(|i| format!("{} {} {:?}", i.name, i.column, i.kind)));
         let Output::Rows { rows, .. } = db.execute(&format!("SELECT * FROM {name}")).unwrap()

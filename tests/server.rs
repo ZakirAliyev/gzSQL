@@ -482,6 +482,55 @@ fn concurrent_transactions_stay_correct() {
 }
 
 #[test]
+fn queries_inside_queries_have_types_and_parameters() {
+    let mut c = Client::new(start());
+    assert_eq!(
+        c.query("CREATE TABLE p (id INT PRIMARY KEY, s TEXT)"),
+        ["CREATE TABLE", "I"]
+    );
+    c.query("CREATE TABLE c (id INT, p INT REFERENCES p ON DELETE CASCADE)");
+    c.query("INSERT INTO p VALUES (1, 'a'), (2, 'b')");
+    assert_eq!(
+        c.query("CREATE VIEW v AS SELECT id, s FROM p"),
+        ["CREATE VIEW", "I"]
+    );
+    let insert = "INSERT INTO c SELECT $1, id FROM v WHERE s = $2";
+    let wanted = ["1", "2", "INSERT 0 1", "I"];
+    assert_eq!(c.query_with(insert, &[Some("5"), Some("b")]), wanted);
+    assert_eq!(c.query("INSERT INTO c VALUES (6, 9)"), ["23503", "I"]);
+    for (sql, value, found) in [
+        ("SELECT (SELECT s FROM p WHERE id = $1)", "2", "b"),
+        (
+            "SELECT s FROM p WHERE id IN (SELECT p FROM c WHERE id = $1)",
+            "5",
+            "b",
+        ),
+        (
+            "SELECT s FROM v WHERE EXISTS (SELECT 1 FROM c WHERE p = v.id AND id = $1)",
+            "5",
+            "b",
+        ),
+        (
+            "SELECT id FROM p WHERE s = $1 UNION SELECT id FROM c WHERE p > 5",
+            "a",
+            "1",
+        ),
+        (
+            "WITH w AS (SELECT id + $1 AS n FROM p) SELECT MAX(n) FROM w",
+            "10",
+            "12",
+        ),
+        ("SELECT id + SUM(id) OVER () FROM p LIMIT $1", "1", "4"),
+    ] {
+        let wanted = ["1", "2", found, "SELECT 1", "I"];
+        assert_eq!(c.query_with(sql, &[Some(value)]), wanted, "{sql}");
+    }
+    assert_eq!(c.query("DELETE FROM p"), ["DELETE 2", "I"]);
+    assert_eq!(c.query("SELECT * FROM c"), ["SELECT 0", "I"]);
+    assert_eq!(c.query("DROP VIEW v"), ["DROP VIEW", "I"]);
+}
+
+#[test]
 fn deeply_nested_statements_do_not_overflow_the_stack() {
     let mut c = Client::new(start());
     for (start, end) in [
@@ -494,6 +543,18 @@ fn deeply_nested_statements_do_not_overflow_the_stack() {
         let sql = format!("SELECT {}'Q'{}", start.repeat(199), end.repeat(199));
         assert_eq!(c.query(&sql), ["Q", "SELECT 1", "I"], "{start}");
         let sql = format!("SELECT {}'Q'{}", start.repeat(5000), end.repeat(5000));
+        assert_eq!(c.query(&sql), ["42601", "I"], "{start}");
+    }
+    for (start, end) in [
+        ("(SELECT ", ")"),
+        ("(SELECT * FROM (SELECT ", " AS a) x)"),
+        ("(WITH w AS (SELECT ", " AS a) SELECT a FROM w)"),
+    ] {
+        // Each of the last two holds two queries.
+        let depth = if start.len() > 10 { 24 } else { 49 };
+        let sql = format!("SELECT {}'Q'{}", start.repeat(depth), end.repeat(depth));
+        assert_eq!(c.query(&sql), ["Q", "SELECT 1", "I"], "{start}");
+        let sql = format!("SELECT {}'Q'{}", start.repeat(60), end.repeat(60));
         assert_eq!(c.query(&sql), ["42601", "I"], "{start}");
     }
 }

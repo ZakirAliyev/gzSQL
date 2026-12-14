@@ -2,49 +2,10 @@
 
 mod common;
 
-use gzsql::engine::{Database, Output, View};
+use gzsql::engine::{Database, Output};
 use gzsql::error::Error;
-use gzsql::parser::parse;
-use gzsql::value::Value;
 
-use common::MemoryDisk;
-
-fn database(statements: &[&str]) -> Database {
-    let mut db = Database::with_disk(Box::new(MemoryDisk::default()), 1000).unwrap();
-    for sql in statements {
-        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
-    }
-    db
-}
-
-/// The result as text, one line per row.
-fn query(db: &mut Database, sql: &str) -> Vec<String> {
-    let statement = parse(sql).unwrap().unwrap();
-    let described = db.describe(&statement, &[], View::Latest).unwrap();
-    let described = described.columns.unwrap();
-    match db.execute(sql) {
-        Ok(Output::Rows { rows, columns }) => rows
-            .iter()
-            .inspect(|row| {
-                // What network clients are told in advance must be true.
-                assert!(
-                    columns.iter().eq(described.iter().map(|(name, _)| name)),
-                    "{sql}"
-                );
-                for (value, (_, data_type)) in row.iter().zip(&described) {
-                    assert!(value.data_type().is_none_or(|t| t == *data_type), "{sql}");
-                }
-            })
-            .map(|row| {
-                row.iter()
-                    .map(Value::to_string)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .collect(),
-        other => panic!("{sql}: {other:?}"),
-    }
-}
+use common::{database, query};
 
 fn shop() -> Database {
     database(&[

@@ -7,47 +7,64 @@
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{AggregateFunction, Column};
+use crate::ast::AggregateFunction;
 use crate::codec::put_value;
 use crate::decimal::Decimal;
 use crate::error::{Error, Result};
-use crate::expr::{Aggregate, Bound};
+use crate::expr::Bound;
+use crate::pager::Pager;
 use crate::value::Value;
 
-pub struct Grouping<'a> {
-    pub keys: Vec<Bound>,
-    pub aggregates: Vec<Aggregate>,
-    /// The columns of the rows before grouping.
-    pub columns: &'a [&'a Column],
+#[derive(Clone, PartialEq)]
+pub struct Aggregate {
+    pub function: AggregateFunction,
+    /// Equal values count once.
+    pub distinct: bool,
+    /// `None` for COUNT(*).
+    pub argument: Option<Bound>,
 }
 
-impl Grouping<'_> {
-    /// Changes an expression to read the grouped row instead of the old one.
-    pub fn rewrite(&self, expr: &mut Bound) -> Result<()> {
+#[derive(Clone)]
+pub struct Grouping {
+    pub keys: Vec<Bound>,
+    pub aggregates: Vec<Aggregate>,
+}
+
+impl Grouping {
+    /// The expressions in it.
+    pub fn parts_mut(&mut self) -> impl Iterator<Item = &mut Bound> {
+        let aggregates = self.aggregates.iter_mut();
+        let arguments = aggregates.flat_map(|aggregate| &mut aggregate.argument);
+        self.keys.iter_mut().chain(arguments)
+    }
+
+    /// Changes an expression to read the grouped row instead of the old one,
+    /// whose columns have the given names.
+    pub fn rewrite(&self, expr: &mut Bound, names: &[&String]) -> Result<()> {
         if let Some(i) = self.keys.iter().position(|key| key == expr) {
             *expr = Bound::Column(i);
             return Ok(());
         }
-        if let Bound::Column(i) = expr {
-            // Aggregates were numbered as if they followed the old columns.
-            let Some(aggregate) = i.checked_sub(self.columns.len()) else {
-                return Err(Error::Query(format!(
-                    "column \"{}\" must be in GROUP BY or inside a function such as COUNT",
-                    self.columns[*i].name
-                )));
-            };
-            *i = self.keys.len() + aggregate;
-            return Ok(());
+        match expr {
+            Bound::Column(i) => Err(Error::Query(format!(
+                "column \"{}\" must be in GROUP BY or inside a function such as COUNT",
+                names[*i]
+            ))),
+            Bound::Aggregate(i) => {
+                *expr = Bound::Column(self.keys.len() + *i);
+                Ok(())
+            }
+            _ => {
+                let mut parts = expr.parts_mut().into_iter();
+                parts.try_for_each(|part| self.rewrite(part, names))
+            }
         }
-        expr.parts_mut()
-            .into_iter()
-            .try_for_each(|part| self.rewrite(part))
     }
 }
 
 /// Collects the rows into groups. Only the running totals stay in memory.
 pub struct Groups<'a> {
-    grouping: &'a Grouping<'a>,
+    grouping: &'a Grouping,
     /// The position in `groups` for each combination of key values.
     positions: HashMap<Vec<u8>, usize>,
     /// In the order in which they were first seen.
@@ -55,7 +72,7 @@ pub struct Groups<'a> {
 }
 
 impl<'a> Groups<'a> {
-    pub fn new(grouping: &'a Grouping<'a>) -> Groups<'a> {
+    pub fn new(grouping: &'a Grouping) -> Groups<'a> {
         let mut groups = Groups {
             grouping,
             positions: HashMap::new(),
@@ -69,16 +86,16 @@ impl<'a> Groups<'a> {
         groups
     }
 
-    pub fn add(&mut self, row: &[Value]) -> Result<()> {
+    pub fn add(&mut self, pager: &mut Pager, row: &[Value]) -> Result<()> {
         let grouping = self.grouping;
-        let keys = grouping.keys.iter().map(|key| key.eval(row));
+        let keys = grouping.keys.iter().map(|key| key.eval(row, pager));
         let position = self.find(keys.collect::<Result<_>>()?);
         let states = &mut self.groups[position].1;
         for (state, aggregate) in states.iter_mut().zip(&grouping.aggregates) {
             match &aggregate.argument {
-                None => state.count += 1,
+                None => state.add_row(),
                 Some(argument) => {
-                    let value = argument.eval(row)?;
+                    let value = argument.eval(row, pager)?;
                     if !aggregate.distinct || state.seen.insert(distinct_key(&[&value])) {
                         state.add(aggregate.function, value)?;
                     }
@@ -104,7 +121,7 @@ impl<'a> Groups<'a> {
         let aggregates = &self.grouping.aggregates;
         self.groups.into_iter().map(move |(mut row, states)| {
             for (state, aggregate) in states.into_iter().zip(aggregates) {
-                row.push(state.finish(aggregate.function)?);
+                row.push(state.result(aggregate.function)?);
             }
             Ok(row)
         })
@@ -128,7 +145,7 @@ pub fn distinct_key(row: &[impl Borrow<Value>]) -> Vec<u8> {
 
 /// The running total of one aggregate in one group. NULLs are left out.
 #[derive(Clone, Default)]
-struct State {
+pub struct State {
     count: i64,
     /// Wide enough that only the final result can be out of range.
     int_sum: i128,
@@ -143,7 +160,12 @@ struct State {
 }
 
 impl State {
-    fn add(&mut self, function: AggregateFunction, value: Value) -> Result<()> {
+    /// For COUNT(*).
+    pub fn add_row(&mut self) {
+        self.count += 1;
+    }
+
+    pub fn add(&mut self, function: AggregateFunction, value: Value) -> Result<()> {
         if value == Value::Null {
             return Ok(());
         }
@@ -174,7 +196,7 @@ impl State {
         Ok(())
     }
 
-    fn finish(self, function: AggregateFunction) -> Result<Value> {
+    pub fn result(&self, function: AggregateFunction) -> Result<Value> {
         let float = |n: f64| {
             let value = n.is_finite().then_some(Value::Float(n));
             value.ok_or_else(|| out_of_range(function))
@@ -182,7 +204,9 @@ impl State {
         let count = self.count;
         match function {
             AggregateFunction::Count => Ok(Value::Int(self.count)),
-            AggregateFunction::Min | AggregateFunction::Max => Ok(self.best.unwrap_or(Value::Null)),
+            AggregateFunction::Min | AggregateFunction::Max => {
+                Ok(self.best.clone().unwrap_or(Value::Null))
+            }
             _ if self.count == 0 => Ok(Value::Null),
             AggregateFunction::Sum => match (self.float_sum, self.decimal_sum) {
                 (Some(sum), _) => float(sum),

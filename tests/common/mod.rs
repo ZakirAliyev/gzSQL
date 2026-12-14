@@ -1,8 +1,13 @@
 //! What several tests use.
 
+#![allow(dead_code)] // no test uses all of it
+
 use std::io;
 
 use gzsql::disk::Disk;
+use gzsql::engine::{Database, Output, View};
+use gzsql::parser::parse;
+use gzsql::value::Value;
 
 #[derive(Default)]
 pub struct MemoryDisk(pub Vec<u8>);
@@ -24,5 +29,60 @@ impl Disk for MemoryDisk {
     }
     fn sync(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+pub fn database(statements: &[&str]) -> Database {
+    let mut db = Database::with_disk(Box::new(MemoryDisk::default()), 1000).unwrap();
+    for sql in statements {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db
+}
+
+/// The result as text, one line per row.
+pub fn query(db: &mut Database, sql: &str) -> Vec<String> {
+    let statement = parse(sql).unwrap().unwrap();
+    let described = db.describe(&statement, &[], View::Latest).unwrap();
+    let described = described.columns.unwrap();
+    match db.execute(sql) {
+        Ok(Output::Rows { rows, columns }) => rows
+            .iter()
+            .inspect(|row| {
+                // What network clients are told in advance must be true.
+                assert!(
+                    columns.iter().eq(described.iter().map(|(name, _)| name)),
+                    "{sql}"
+                );
+                for (value, (_, data_type)) in row.iter().zip(&described) {
+                    assert!(value.data_type().is_none_or(|t| t == *data_type), "{sql}");
+                }
+            })
+            .map(|row| {
+                row.iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect(),
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+/// Runs something that must fail, and gives the message.
+pub fn error(db: &mut Database, sql: &str) -> String {
+    match db.execute(sql) {
+        Err(e) => e.to_string(),
+        Ok(output) => panic!("{sql}: {output:?}"),
+    }
+}
+
+/// A simple generator of random numbers below a limit.
+pub fn random(mut seed: u64) -> impl FnMut(u64) -> u64 {
+    move |limit| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % limit
     }
 }

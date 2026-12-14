@@ -31,32 +31,42 @@ psql -h 127.0.0.1 -p 5433
 ## What works
 
 - `CREATE TABLE [IF NOT EXISTS] t (col TYPE [rules], ...)`, see the types below.
-  The rules are `NOT NULL`, `PRIMARY KEY`, `UNIQUE` and `DEFAULT value`, which
-  may be `NOW()` or `CURRENT_DATE`.
+  The rules are `NOT NULL`, `PRIMARY KEY`, `UNIQUE`, `REFERENCES` (see foreign
+  keys below) and `DEFAULT value`, which may be `NOW()` or `CURRENT_DATE`.
 - `ALTER TABLE t ADD col TYPE [rules]`, `DROP col`, `RENAME col TO new`,
   `RENAME TO new`
 - `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON t (col)`
-- `DROP TABLE [IF EXISTS] t`, `DROP INDEX [IF EXISTS] name`
+- `CREATE VIEW [IF NOT EXISTS] name [(cols)] AS query`
+- `DROP TABLE [IF EXISTS] t`, `DROP INDEX [IF EXISTS] name`,
+  `DROP VIEW [IF EXISTS] name`
 - `INSERT INTO t [(cols)] VALUES (...), (...) [RETURNING * | expr, ...]`. The
-  word `DEFAULT` may stand for a value.
+  word `DEFAULT` may stand for a value. `INSERT INTO t [(cols)] query` inserts
+  the rows of a query.
 - `UPDATE t SET col = value, ... [WHERE ...]` and `DELETE FROM t [WHERE ...]`
 - `BEGIN`, `COMMIT`, `ROLLBACK`
 - Queries:
 
   ```sql
-  SELECT [DISTINCT] * | expr [AS name], ...
-  FROM t [[AS] alias]
+  [WITH name [(cols)] AS (query), ...]
+  SELECT [DISTINCT] * | t.* | expr [AS name], ...
+  FROM t [[AS] alias]                    -- t is a table, a view or (query)
   [[INNER] JOIN | LEFT [OUTER] JOIN t2 [[AS] alias] ON ...] ...
   [WHERE ...]
   [GROUP BY expr, ...] [HAVING ...]
+  [UNION [ALL] | INTERSECT | EXCEPT SELECT ...] ...
   [ORDER BY expr [ASC | DESC], ...]      -- NULL counts as the smallest value
   [LIMIT n [OFFSET m]]
   ```
 
+- Queries inside expressions, also in `INSERT`, `UPDATE` and `DELETE`:
+  `(query)` with one column and at most one row, `[NOT] EXISTS (query)` and
+  `x [NOT] IN (query)`. They may use columns of the query around them.
+
 - `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, also as `COUNT(DISTINCT expr)`.
   They leave out NULLs, and `ORDER BY` may use a name given with `AS`.
 - Parameters (`$1`, `$2`, ...) when a client library sends them
-- `EXPLAIN SELECT ...` shows how a query would run
+- `EXPLAIN query` shows how a query would run. It does not show the queries
+  inside expressions, and it runs those that do not depend on a row.
 - Conditions: `= <> < <= > >=`, `AND`, `OR`, `NOT`, `IS [NOT] NULL`,
   `[NOT] IN (...)`, `[NOT] BETWEEN x AND y`, `[NOT] LIKE`. In a pattern, `%` is
   any text, `_` is one character, and `\` makes the next character an ordinary
@@ -71,6 +81,46 @@ after the largest number so far, including those given by hand. UNIQUE allows
 many NULLs, and is checked at the end of an `UPDATE`, so `SET id = id + 1` works.
 
 Without `ORDER BY`, the order of joined rows is not promised.
+
+### Foreign keys
+
+```sql
+CREATE TABLE orders (
+  id SERIAL PRIMARY KEY,
+  user_id INT REFERENCES users ON DELETE CASCADE,   -- or users (col)
+  city TEXT,
+  FOREIGN KEY (city) REFERENCES cities (name)
+)
+```
+
+`ON DELETE` may be `NO ACTION` or `RESTRICT` (both refuse, and are the default),
+`CASCADE` or `SET NULL`. The column referred to must be a `PRIMARY KEY` or
+`UNIQUE` and have the same type. Keys are checked at the end of each statement,
+so the order of the rows in it does not matter. A table, column or index that a
+key needs cannot be dropped.
+
+The referring column gets no index by itself. Make one if rows of the other
+table are deleted often, or each such statement reads the whole table.
+
+### Views
+
+A view is a stored query that runs each time it is used. It can be read like a
+table but not changed. A table can be dropped while a view uses it; the view then
+gives an error until the table is back.
+
+### Window functions
+
+```sql
+SELECT name, city, RANK() OVER (PARTITION BY city ORDER BY total DESC) FROM users;
+SELECT day, SUM(total) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)
+FROM days;
+```
+
+`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE(n)`, `LAG` and `LEAD`
+`(expr [, distance [, default]])`, `FIRST_VALUE`, `LAST_VALUE`, and `COUNT`,
+`SUM`, `AVG`, `MIN`, `MAX`. They may stand in `SELECT` and `ORDER BY`. With
+`ORDER BY` but without `ROWS`, a window goes from the first row to the last one
+that is equal to the current row.
 
 ### Types
 
@@ -113,8 +163,10 @@ text → `lexer` → `parser` → `engine` → `btree` → `pager` → `disk`
 `server` runs the statements of all clients on one thread; `connection` speaks
 the protocol with each of them.
 
-A query goes from `engine` through `plan` (chooses how to run it) and `exec`
-(runs it), then through `group` if it has groups.
+A query goes from `engine` through `bind` (finds what the names stand for and
+checks types) to `query`, which uses `plan` (chooses how to read the tables),
+`exec` (reads and joins them), `group` and `window`. Changes of rows go through
+`changes`, which keeps `UNIQUE` and the foreign keys.
 
 - The file is made of 4 KB pages. At most 16 MB of them are kept in memory, so
   a table may be larger than RAM. (A query's result still has to fit.)
@@ -123,6 +175,12 @@ A query goes from `engine` through `plan` (chooses how to run it) and `exec`
 - **Planner:** it estimates row counts from the shape of the B+Trees, so no
   statistics are stored. From those it chooses the order of the tables, index or
   full scan, and for each join an index lookup or a hash table.
+- **Queries inside queries:** one that does not depend on the row around it runs
+  once, before the plan is made, so its result can lead to an index. One that
+  does depend runs once for each different value. If it looks for a column without
+  an index, it makes one in memory for the time of the statement.
+- Conditions on a view, or on a query in `FROM`, are moved into it when that
+  cannot change the result, so they can use the indexes of its tables.
 - **Crash safety:** a saved page is never changed in place. Changes go to free
   pages, then the header switches to the new version. A crash at any moment
   leaves either the old or the new version, and a statement is confirmed only
@@ -166,8 +224,15 @@ A query goes from `engine` through `plan` (chooses how to run it) and `exec`
 - Tables are not reordered in a query that has a `LEFT JOIN`.
 - Aggregates read all matching rows, even `COUNT(*)` and `MAX` of an indexed
   column.
-- All groups of a query are kept in memory, and so are all rows that `DISTINCT`
-  has to compare.
+- All groups of a query are kept in memory, and so are all rows that `DISTINCT`,
+  `UNION`, `INTERSECT` or `EXCEPT` has to compare, all rows of a query with
+  window functions, and those of a `WITH` query that is used several times.
+- Not supported: `WITH RECURSIVE`, `INTERSECT ALL`, `EXCEPT ALL`, keys with
+  `ON UPDATE CASCADE`, windows with `RANGE` or a name. Foreign keys cannot be
+  added to or removed from an existing column.
+- A window whose start moves, such as `ROWS 1000 PRECEDING`, is added up again for
+  each row.
+- Queries can be nested 50 deep, views included.
 - `ALTER TABLE ... ADD` and `DROP` write the whole table again. Rules of an
   existing column cannot be changed, except with `CREATE UNIQUE INDEX` and
   `DROP INDEX`.

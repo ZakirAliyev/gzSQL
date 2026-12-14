@@ -559,8 +559,7 @@ fn fixed_values_of_other_types_use_an_index() {
             &format!("EXPLAIN SELECT i FROM t WHERE {condition}"),
         );
         let uses_index = plan[0].contains("index");
-        // A calculation is not looked through.
-        assert_eq!(uses_index, !condition.contains("-(-"), "{condition}");
+        assert!(uses_index, "{condition}");
     }
 }
 

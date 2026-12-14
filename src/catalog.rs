@@ -1,0 +1,192 @@
+//! The tables and views of a database. (How they are stored is in `codec`.)
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use crate::ast::{Column, Default, IndexKind, OnDelete};
+use crate::datetime;
+use crate::error::{Error, Result};
+use crate::pager::PageId;
+use crate::value::{DataType, Value};
+
+#[derive(Debug, Clone)]
+pub struct Table {
+    pub(crate) id: u64,
+    pub columns: Vec<Column>,
+    pub indexes: Vec<Index>,
+    pub foreign_keys: Vec<ForeignKey>,
+    pub(crate) root: PageId,
+    pub(crate) next_row: u64,
+    /// The largest number that the SERIAL column has had.
+    pub(crate) last_serial: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Index {
+    pub name: String,
+    /// Position of the indexed column in the table.
+    pub column: usize,
+    pub kind: IndexKind,
+    pub(crate) root: PageId,
+}
+
+/// The values of a column must also be in a column of another table, the
+/// parent, or be NULL. That column is UNIQUE or the primary key.
+#[derive(Debug, Clone, Copy)]
+pub struct ForeignKey {
+    pub column: usize,
+    /// The number of the table, since its name may change.
+    pub parent: u64,
+    pub parent_column: usize,
+    pub on_delete: OnDelete,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredView {
+    pub(crate) id: u64,
+    pub columns: Option<Vec<String>>,
+    /// The text of its query. It is read anew for each use, so it sees the
+    /// tables as they are then.
+    pub sql: String,
+}
+
+/// Tables and views share their names and their numbers.
+#[derive(Debug, Clone, std::default::Default)]
+pub struct Catalog {
+    pub tables: BTreeMap<String, Rc<Table>>,
+    pub views: BTreeMap<String, Rc<StoredView>>,
+}
+
+impl Catalog {
+    pub fn table(&self, name: &str) -> Result<&Rc<Table>> {
+        self.tables.get(name).ok_or_else(|| {
+            Error::Query(if self.views.contains_key(name) {
+                format!("\"{name}\" is a view, not a table")
+            } else {
+                format!("no table \"{name}\"")
+            })
+        })
+    }
+
+    pub fn table_by_id(&self, id: u64) -> Option<(&String, &Rc<Table>)> {
+        self.tables.iter().find(|(_, table)| table.id == id)
+    }
+
+    pub fn next_id(&self) -> u64 {
+        let tables = self.tables.values().map(|t| t.id);
+        let views = self.views.values().map(|v| v.id);
+        tables.chain(views).max().unwrap_or(0) + 1
+    }
+
+    pub fn check_is_new(&self, name: &str) -> Result<()> {
+        let kind = if self.tables.contains_key(name) {
+            "table"
+        } else if self.views.contains_key(name) {
+            "view"
+        } else {
+            return Ok(());
+        };
+        Err(Error::Query(format!("{kind} \"{name}\" already exists")))
+    }
+
+    /// The table of an index, and its position there.
+    pub fn find_index(&self, name: &str) -> Option<(String, usize)> {
+        self.tables.iter().find_map(|(table_name, table)| {
+            let i = table.indexes.iter().position(|i| i.name == name)?;
+            Some((table_name.clone(), i))
+        })
+    }
+
+    /// The foreign keys that refer to table `id`: whose, and the position there.
+    pub fn references_to(&self, id: u64) -> Vec<(String, usize)> {
+        let mut found = Vec::new();
+        for (name, table) in &self.tables {
+            for (i, key) in table.foreign_keys.iter().enumerate() {
+                if key.parent == id {
+                    found.push((name.clone(), i));
+                }
+            }
+        }
+        found
+    }
+}
+
+impl Table {
+    /// The index that keeps the values of a column unique.
+    pub fn unique_index(&self, column: usize) -> Option<&Index> {
+        let mut indexes = self.indexes.iter();
+        indexes.find(|i| i.column == column && i.kind != IndexKind::Plain)
+    }
+
+    /// What column `i` of a new row gets when `value` was given, or none.
+    pub(crate) fn value_or_default(&mut self, i: usize, value: Option<Value>) -> Result<Value> {
+        let column = &self.columns[i];
+        match value {
+            None if column.serial => {
+                let next = self.last_serial.checked_add(1);
+                self.last_serial = next.ok_or_else(|| {
+                    Error::Query(format!("column \"{}\" has no number left", column.name))
+                })?;
+                Ok(Value::Int(self.last_serial))
+            }
+            None => match &column.default {
+                Default::Value(value) => Ok(value.clone()),
+                Default::Now => convert(Value::Timestamp(datetime::now()), column),
+            },
+            Some(value) => {
+                self.note_serial(i, &value);
+                Ok(value)
+            }
+        }
+    }
+
+    /// Keeps later automatic numbers above one that was given by hand.
+    pub(crate) fn note_serial(&mut self, i: usize, value: &Value) {
+        if let Value::Int(n) = value
+            && self.columns[i].serial
+        {
+            self.last_serial = self.last_serial.max(*n);
+        }
+    }
+
+    pub(crate) fn check_not_null(&self, row: &[Value]) -> Result<()> {
+        for (value, column) in row.iter().zip(&self.columns) {
+            if column.not_null && *value == Value::Null {
+                return Err(Error::IsNull(format!(
+                    "column \"{}\" cannot be NULL",
+                    column.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn column_index(name: &str, columns: &[Column]) -> Result<usize> {
+    columns
+        .iter()
+        .position(|c| c.name == name)
+        .ok_or_else(|| Error::Query(format!("no column \"{name}\"")))
+}
+
+/// Makes a value ready to be stored in a column.
+pub fn convert(value: Value, column: &Column) -> Result<Value> {
+    check_type(value.data_type(), column)?;
+    let about = |e| match e {
+        Error::Query(m) => Error::Query(format!("column \"{}\": {m}", column.name)),
+        other => other,
+    };
+    value.cast(column.data_type, column.size).map_err(about)
+}
+
+/// Whether a column accepts the type without CAST.
+pub fn check_type(actual: Option<DataType>, column: &Column) -> Result<()> {
+    let expected = column.data_type;
+    match actual {
+        Some(actual) if !actual.fits_into(expected) => Err(Error::Query(format!(
+            "column \"{}\" is {expected}, got {actual}",
+            column.name
+        ))),
+        _ => Ok(()),
+    }
+}

@@ -4,8 +4,9 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::ExitCode;
 
-use gzsql::ast::{Column, Default, IndexKind};
-use gzsql::engine::{Database, Index, Output};
+use gzsql::ast::{Column, Default, IndexKind, OnDelete};
+use gzsql::catalog::{Index, Table};
+use gzsql::engine::{Database, Output};
 use gzsql::error::Result;
 use gzsql::lexer::split_statements;
 use gzsql::server;
@@ -37,6 +38,19 @@ End every SQL statement with ';'. It may span several lines.
   SELECT ROUND(total * 1.18, 2), UPPER(data ->> 'city') FROM bills
     WHERE due < CURRENT_DATE AND EXTRACT(YEAR FROM made) = 2026;
 
+  CREATE TABLE orders (id SERIAL PRIMARY KEY,
+    user_id INT REFERENCES users (id) ON DELETE CASCADE, total DECIMAL(10, 2));
+  SELECT name FROM users WHERE id IN (SELECT user_id FROM orders);
+  SELECT name, (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) AS orders
+    FROM users u;
+  WITH sums AS (SELECT user_id, SUM(total) AS sum FROM orders GROUP BY user_id)
+    SELECT u.name, s.sum FROM users u JOIN sums s ON s.user_id = u.id;
+  SELECT name FROM users UNION SELECT city FROM places;
+                                     also UNION ALL, INTERSECT, EXCEPT
+  SELECT *, RANK() OVER (PARTITION BY user_id ORDER BY total DESC) FROM orders;
+  CREATE VIEW big AS SELECT * FROM orders WHERE total > 100;
+  DROP VIEW big;
+
   Types: INT, FLOAT, DECIMAL(digits, after point), TEXT, BOOL, DATE, TIMESTAMP,
   BLOB, JSON, SERIAL. The README lists the functions.
 
@@ -46,7 +60,7 @@ End every SQL statement with ';'. It may span several lines.
   COMMIT;    save everything since BEGIN
   ROLLBACK;  undo everything since BEGIN
 
-  .tables   list the tables with their columns and indexes
+  .tables   list the tables with their columns and indexes, and the views
   .help     show this text
   .exit     quit";
 
@@ -180,8 +194,10 @@ fn run_statement(out: &mut impl Write, db: &mut Database, sql: &str) -> Result<b
         Ok(Output::Nothing) => {}
         Ok(Output::TableCreated) => writeln!(out, "Table created.")?,
         Ok(Output::IndexCreated) => writeln!(out, "Index created.")?,
+        Ok(Output::ViewCreated) => writeln!(out, "View created.")?,
         Ok(Output::TableDropped) => writeln!(out, "Table dropped.")?,
         Ok(Output::IndexDropped) => writeln!(out, "Index dropped.")?,
+        Ok(Output::ViewDropped) => writeln!(out, "View dropped.")?,
         Ok(Output::TableAltered) => writeln!(out, "Table changed.")?,
         Ok(Output::Skipped(_)) => writeln!(out, "Nothing to do.")?,
         Ok(Output::Inserted(n)) => writeln!(out, "{} inserted.", count_rows(n))?,
@@ -200,7 +216,7 @@ fn run_statement(out: &mut impl Write, db: &mut Database, sql: &str) -> Result<b
 }
 
 fn print_tables(out: &mut impl Write, db: &Database) -> io::Result<()> {
-    if db.tables().is_empty() {
+    if db.tables().is_empty() && db.views().is_empty() {
         writeln!(out, "No tables yet.")?;
     }
     for (name, table) in db.tables() {
@@ -210,7 +226,9 @@ fn print_tables(out: &mut impl Write, db: &Database) -> io::Result<()> {
             .enumerate()
             .map(|(i, column)| {
                 let is_primary = |x: &Index| x.column == i && x.kind == IndexKind::Primary;
-                describe_column(column, table.indexes.iter().any(is_primary))
+                let mut text = describe_column(column, table.indexes.iter().any(is_primary));
+                text.push_str(&describe_references(db, table, i));
+                text
             })
             .collect();
         writeln!(out, "{name} ({})", columns.join(", "))?;
@@ -223,7 +241,28 @@ fn print_tables(out: &mut impl Write, db: &Database) -> io::Result<()> {
             writeln!(out, "  {unique}index {} ({column})", index.name)?;
         }
     }
+    for (name, view) in db.views() {
+        let columns = view.columns.as_ref();
+        let columns = columns.map_or(String::new(), |c| format!(" ({})", c.join(", ")));
+        writeln!(out, "view {name}{columns} AS {}", view.sql)?;
+    }
     Ok(())
+}
+
+fn describe_references(db: &Database, table: &Table, column: usize) -> String {
+    let mut text = String::new();
+    for key in table.foreign_keys.iter().filter(|key| key.column == column) {
+        if let Some((name, parent)) = db.table_by_id(key.parent) {
+            let column = &parent.columns[key.parent_column].name;
+            text.push_str(&format!(" REFERENCES {name} ({column})"));
+        }
+        text.push_str(match key.on_delete {
+            OnDelete::Refuse => "",
+            OnDelete::Cascade => " ON DELETE CASCADE",
+            OnDelete::SetNull => " ON DELETE SET NULL",
+        });
+    }
+    text
 }
 
 fn describe_column(column: &Column, is_primary: bool) -> String {

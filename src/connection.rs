@@ -504,6 +504,7 @@ impl<'a> Connection<'a> {
             Error::Query(_) => "42000",
             Error::NotUnique(_) => "23505",
             Error::IsNull(_) => "23502",
+            Error::ForeignKey(_) => "23503",
             Error::Corrupt(_) => "XX001",
             Error::Io(_) => "58030",
             Error::Busy => "55P03",
@@ -512,7 +513,10 @@ impl<'a> Connection<'a> {
         let mut out = Vec::new();
         let text = match error {
             // Clients add "ERROR:" themselves.
-            Error::Query(text) | Error::NotUnique(text) | Error::IsNull(text) => text.clone(),
+            Error::Query(text)
+            | Error::NotUnique(text)
+            | Error::IsNull(text)
+            | Error::ForeignKey(text) => text.clone(),
             other => other.to_string(),
         };
         error_message(&mut out, "ERROR", code, &text);
@@ -577,8 +581,10 @@ fn tag(output: &Output, rows_tag: &str) -> String {
         Output::Nothing => String::new(),
         Output::TableCreated => "CREATE TABLE".into(),
         Output::IndexCreated => "CREATE INDEX".into(),
+        Output::ViewCreated => "CREATE VIEW".into(),
         Output::TableDropped => "DROP TABLE".into(),
         Output::IndexDropped => "DROP INDEX".into(),
+        Output::ViewDropped => "DROP VIEW".into(),
         Output::TableAltered => "ALTER TABLE".into(),
         Output::Skipped(tag) => (*tag).into(),
         Output::Inserted(n) => format!("INSERT 0 {n}"),
