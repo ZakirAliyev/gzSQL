@@ -70,7 +70,7 @@ fn serve(path: &str, port: u16) -> Result<bool> {
     let db = Database::open(path)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let port = listener.local_addr()?.port();
-    println!("GZSql {} - {path}", env!("CARGO_PKG_VERSION"));
+    println!("gzSQL {} - {path}", env!("CARGO_PKG_VERSION"));
     println!("Listening on 127.0.0.1:{port}. Connect with: psql -h 127.0.0.1 -p {port}");
     println!("There is no password: every program on this computer can connect.");
     println!("Press Ctrl-C to stop. Saved data is safe at any moment.");
@@ -85,7 +85,7 @@ fn run(path: &str) -> Result<bool> {
     let mut out = io::stdout().lock();
     let interactive = io::stdin().is_terminal();
     if interactive {
-        writeln!(out, "GZSql {} - {path}", env!("CARGO_PKG_VERSION"))?;
+        writeln!(out, "gzSQL {} - {path}", env!("CARGO_PKG_VERSION"))?;
         writeln!(out, "Type .help for help, .exit to quit.")?;
     }
 

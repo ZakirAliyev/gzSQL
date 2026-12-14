@@ -407,7 +407,7 @@ impl Pager {
 
         if start.starts_with(OLD_MAGIC) {
             return Err(Error::Query(
-                "this file was made by GZSql 0.1, whose format is no longer supported".into(),
+                "this file was made by gzSQL 0.1, whose format is no longer supported".into(),
             ));
         }
         let copies = [0, 1].map(|i| decode_header(&start[i * PAGE_SIZE..]));
@@ -419,7 +419,7 @@ impl Pager {
             None if start.starts_with(MAGIC) => {
                 return Err(Error::Corrupt("both copies of the header are bad".into()));
             }
-            None => return Err(Error::Corrupt("this is not a GZSql file".into())),
+            None => return Err(Error::Corrupt("this is not a gzSQL file".into())),
         };
         // Without pages there is nothing to miss: only the headers, checked above.
         if header.page_count > FIRST_PAGE && len < offset(header.page_count) {

@@ -8,7 +8,7 @@ pub enum Error {
     Syntax(String),
     /// The SQL is valid but cannot be run, e.g. the table does not exist.
     Query(String),
-    /// The database file is damaged or is not a GZSql file.
+    /// The database file is damaged or is not a gzSQL file.
     Corrupt(String),
     Io(io::Error),
     /// Another connection has a transaction open.

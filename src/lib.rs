@@ -1,4 +1,4 @@
-//! GZSql: a small SQL database written from scratch.
+//! gzSQL: a small SQL database written from scratch.
 //!
 //! A statement travels through the modules in this order:
 //! text -> `lexer` (tokens) -> `parser` (AST) -> `engine` (runs it) -> `btree` -> `pager`

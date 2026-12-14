@@ -1,4 +1,9 @@
-# GZSql
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
+    <img src="assets/logo-light.png" alt="gzSQL" width="480">
+  </picture>
+</h1>
 
 A small SQL database written from scratch in Rust, with no dependencies.
 
