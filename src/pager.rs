@@ -12,12 +12,15 @@
 //! ```text
 //! page 0, 1  two copies of the header: magic, commit number, page count,
 //!            catalog root, first free-list page, root of the history, time,
-//!            how long to keep history, last number in the catalog, CRC
+//!            how long to keep history, last number in the catalog, what a
+//!            program must know to use the file, CRC
 //! page 2..   CRC (u32) | kind (u8) | unused (u8) | count (u16) | content
 //! ```
 //!
 //! All numbers are little-endian. The CRC also covers the page number, so a
 //! page that landed in the wrong place is noticed too.
+//!
+//! `docs/FORMAT.md` describes the whole file. Every later version must read it.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -41,11 +44,20 @@ pub const KIND_INNER: u8 = 2;
 pub const KIND_OVERFLOW: u8 = 3;
 const KIND_FREE_LIST: u8 = 4;
 
-const MAGIC: &[u8; 8] = b"GZSQL003";
+const MAGIC: &[u8; 8] = b"GZSQL004";
+/// Version 0.13.
+const MAGIC_3: &[u8; 8] = b"GZSQL003";
 /// Up to version 0.12. The header ended after the free list.
 const MAGIC_2: &[u8; 8] = b"GZSQL002";
 const OLD_MAGIC: &[u8; 8] = b"GZSQL001";
-const HEADER_CRC_AT: usize = 56;
+/// What all formats begin with, also later ones.
+const MAGIC_START: &[u8] = b"GZSQL";
+/// A u64 with one bit for each thing in the file that came after version 1.0
+/// and that older programs would misunderstand. There is none yet.
+const NEEDS_AT: usize = 56;
+/// The CRC of everything before it. It stays here in all later formats.
+const HEADER_CRC_AT: usize = PAGE_SIZE - 4;
+const HEADER_CRC_AT_3: usize = 56;
 const HEADER_CRC_AT_2: usize = 28;
 
 /// A free-list page holds the next page's number at 8, then free page numbers.
@@ -715,6 +727,12 @@ impl Pager {
                 "this file was made by gzSQL 0.1, whose format is no longer supported".into(),
             ));
         }
+        // Also if it is only one of them: the other one is then the version before.
+        if [0, 1].iter().any(|i| is_newer(&start[i * PAGE_SIZE..])) {
+            return Err(Error::Query(
+                "this file needs a newer version of gzSQL".into(),
+            ));
+        }
         let copies = [0, 1].map(|i| decode_header(&start[i * PAGE_SIZE..]));
         let newest = copies.iter().flatten().max_by_key(|h| h.commit).copied();
 
@@ -724,7 +742,7 @@ impl Pager {
             None if is_unfinished_new_file(&start, len) => {
                 return Err(Error::Corrupt("the file is empty".into()));
             }
-            None if start.starts_with(MAGIC) || start.starts_with(MAGIC_2) => {
+            None if start.starts_with(MAGIC_START) => {
                 return Err(Error::Corrupt("both copies of the header are bad".into()));
             }
             None => return Err(Error::Corrupt("this is not a gzSQL file".into())),
@@ -773,35 +791,40 @@ fn encode_header(header: &Header) -> Page {
     page
 }
 
+/// Whether a good header tells that this program does not know enough.
+fn is_newer(bytes: &[u8]) -> bool {
+    let bytes = &bytes[..PAGE_SIZE];
+    bytes.starts_with(MAGIC_START)
+        && crc32(&[&bytes[..HEADER_CRC_AT]]) == get_u32(bytes, HEADER_CRC_AT)
+        && (!bytes.starts_with(MAGIC) || get_u64(bytes, NEEDS_AT) != 0)
+}
+
 fn decode_header(bytes: &[u8]) -> Option<Header> {
-    let is_old = bytes.starts_with(MAGIC_2);
-    let crc_at = if is_old {
-        HEADER_CRC_AT_2
-    } else {
-        HEADER_CRC_AT
+    let has_history = !bytes.starts_with(MAGIC_2);
+    let crc_at = match bytes.first_chunk()? {
+        MAGIC => HEADER_CRC_AT,
+        MAGIC_3 => HEADER_CRC_AT_3,
+        MAGIC_2 => HEADER_CRC_AT_2,
+        _ => return None,
     };
-    let valid = (is_old || bytes.starts_with(MAGIC))
-        && crc32(&[&bytes[..crc_at]]) == get_u32(bytes, crc_at);
-    let long = |at| u64::from(get_u32(bytes, at)) | u64::from(get_u32(bytes, at + 4)) << 32;
-    let state = State {
+    if crc32(&[&bytes[..crc_at]]) != get_u32(bytes, crc_at) {
+        return None;
+    }
+    let mut state = State {
         catalog_root: get_u32(bytes, 20),
         ..EMPTY.state
     };
-    valid.then(|| Header {
-        commit: long(8),
+    if has_history {
+        state.history_root = get_u32(bytes, 28);
+        state.time = get_u64(bytes, 32) as i64;
+        state.keep = get_u64(bytes, 40) as i64;
+        state.last_id = get_u64(bytes, 48);
+    }
+    Some(Header {
+        commit: get_u64(bytes, 8),
         page_count: get_u32(bytes, 16),
         free_list: get_u32(bytes, 24),
-        state: if is_old {
-            state
-        } else {
-            State {
-                history_root: get_u32(bytes, 28),
-                time: long(32) as i64,
-                keep: long(40) as i64,
-                last_id: long(48),
-                ..state
-            }
-        },
+        state,
     })
 }
 
@@ -821,6 +844,10 @@ pub fn get_u16(bytes: &[u8], at: usize) -> usize {
 
 pub fn get_u32(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+fn get_u64(bytes: &[u8], at: usize) -> u64 {
+    u64::from(get_u32(bytes, at)) | u64::from(get_u32(bytes, at + 4)) << 32
 }
 
 /// `value` is always a count or position inside one page, so it fits.

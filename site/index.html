@@ -1,0 +1,76 @@
+<section class="intro">
+  <h1>A SQL database, written from zero</h1>
+  <p>
+    gzSQL has its own parser, planner, B+Trees, crash-safe file and server, in Rust and
+    without a single dependency. This is the whole of it, running in your browser.
+  </p>
+</section>
+
+<section class="demo" aria-label="Try it">
+  <div class="examples" id="examples" role="group" aria-label="Examples"></div>
+  <div class="panes">
+    <div class="pane">
+      <label for="sql">SQL</label>
+      <textarea id="sql" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+      <div class="bar">
+        <button type="button" id="run" class="main" disabled>Run</button>
+        <button type="button" id="stop" hidden>Stop</button>
+        <button type="button" id="reset">Start over</button>
+        <span id="status" role="status"></span>
+      </div>
+    </div>
+    <div class="pane">
+      <span class="label">Result</span>
+      <div id="results" aria-live="polite"></div>
+    </div>
+  </div>
+  <p class="note">
+    There are two tables: <code>users</code> with 10 rows and <code>orders</code> with 5,000.
+    Ctrl+Enter or ⌘+Enter runs everything, or only what is selected. The data stays in this
+    page and is gone when you close it.
+  </p>
+</section>
+
+<section class="install">
+  <h2>Install it</h2>
+  <p>
+    One program for macOS, Linux and Windows, which needs nothing else:
+    <a href="https://github.com/ZakirAliyev/gzSQL/releases/latest">download the latest release</a>,
+    or build it with Rust.
+  </p>
+  <pre><code>cargo install --locked --git https://github.com/ZakirAliyev/gzSQL
+
+gzsql my.db          # open a file, or make it
+gzsql serve my.db    # let programs connect to it, also those made for PostgreSQL</code></pre>
+</section>
+
+<section>
+  <h2>What is in it</h2>
+  <dl class="parts">
+    <div>
+      <dt><a href="sql.html">SQL</a></dt>
+      <dd>Joins, subqueries, views, window functions, foreign keys, decimals, dates and JSON.</dd>
+    </div>
+    <div>
+      <dt><a href="sql.html#looking-back-in-time">History</a></dt>
+      <dd>Reads a table as it was an hour or a week ago, if you let it keep that.</dd>
+    </div>
+    <div>
+      <dt><a href="internals.html">Crash safety</a></dt>
+      <dd>Tested by cutting the power at every single write. Every page has a checksum.</dd>
+    </div>
+    <div>
+      <dt><a href="server.html">Server</a></dt>
+      <dd>Users with passwords and rights. Reading never waits for writing.</dd>
+    </div>
+    <div>
+      <dt><a href="format.html">A file that lasts</a></dt>
+      <dd>What version 1.0 writes, every later 1.x will open. Each byte is described.</dd>
+    </div>
+    <div>
+      <dt><a href="limits.html">Limits</a></dt>
+      <dd>It is made for learning how databases work. Do not trust it with data you cannot lose.</dd>
+    </div>
+  </dl>
+</section>
+<script type="module" src="demo.js"></script>

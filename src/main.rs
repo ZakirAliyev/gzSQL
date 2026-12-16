@@ -55,7 +55,7 @@ End every SQL statement with ';'. It may span several lines.
   DROP VIEW big;
 
   Types: INT, FLOAT, DECIMAL(digits, after point), TEXT, BOOL, DATE, TIMESTAMP,
-  BLOB, JSON, SERIAL. The README lists the functions.
+  BLOB, JSON, SERIAL. docs/SQL.md lists the functions.
 
   EXPLAIN SELECT ...;   show how a query would run
 
@@ -126,6 +126,14 @@ fn start() -> ExitCode {
         ["connect", target] => (target, connect(target)),
         ["check", path] => (path, check(path)),
         ["restore", backup, path] => (backup, restore(backup, path)),
+        ["--version" | "-V"] => {
+            println!("gzSQL {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        ["--help" | "-h"] => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
         [] => ("gzsql.db", open("gzsql.db")),
         [path] if !COMMANDS.contains(&path) && !path.starts_with('-') => (path, open(path)),
         _ => {

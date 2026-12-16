@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::btree::{self, Builder, Cursor};
 use crate::catalog::Catalog;
 use crate::codec::{encode_table, encode_user, encode_view};
-use crate::disk::FileDisk;
+use crate::disk::{FileDisk, check_has_files};
 use crate::error::{Error, Result};
 use crate::pager::{NONE, PageId, Pager, State};
 
@@ -20,6 +20,7 @@ const COPY_PAGES: usize = 1024;
 /// Writes a copy of the database to a new file. It appears there only when it
 /// is complete and would survive a power cut.
 pub fn back_up(from: &mut Pager, catalog: &Catalog, path: &Path) -> Result<()> {
+    check_has_files()?;
     check_is_new(path)?;
     let unfinished = Unfinished::beside(path);
     let mut to = Pager::open(Box::new(FileDisk::create(&unfinished.0)?), COPY_PAGES)?;

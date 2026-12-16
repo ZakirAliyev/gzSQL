@@ -29,6 +29,15 @@ pub trait Disk: Send + Sync {
     }
 }
 
+/// Whether this system has files at all. The browser has not.
+pub fn check_has_files() -> io::Result<()> {
+    if cfg!(any(unix, windows)) {
+        Ok(())
+    } else {
+        Err(io::Error::other("there are no files here"))
+    }
+}
+
 pub struct FileDisk {
     file: File,
     is_read_only: bool,
@@ -139,4 +148,15 @@ pub fn write_at(file: &File, mut offset: u64, mut data: &[u8]) -> io::Result<()>
         offset += n as u64;
     }
     Ok(())
+}
+
+/// In the browser there are no files; the demo brings its own `Disk`.
+#[cfg(not(any(unix, windows)))]
+pub fn read_at(_: &File, _: u64, _: &mut [u8]) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn write_at(_: &File, _: u64, _: &[u8]) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }

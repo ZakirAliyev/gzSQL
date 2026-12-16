@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::atomic::{self, AtomicU64};
 
 use crate::codec::{decode_row, encode_row};
+use crate::disk::check_has_files;
 use crate::error::{Error, Result};
 use crate::pager::Pager;
 use crate::value::Value;
@@ -223,6 +224,7 @@ impl PartWriter {
 /// A file that only this program can open and that is gone when it is closed,
 /// also if the program is killed.
 fn temporary_file() -> io::Result<File> {
+    check_has_files()?;
     static COUNT: AtomicU64 = AtomicU64::new(0);
     loop {
         let n = COUNT.fetch_add(1, atomic::Ordering::Relaxed);

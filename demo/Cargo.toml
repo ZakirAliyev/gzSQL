@@ -1,0 +1,22 @@
+# gzSQL for the browser: the same engine, with the file in memory. A package of its
+# own, so that the database itself stays free of it.
+[package]
+name = "gzsql-demo"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+gzsql = { path = ".." }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+[workspace]

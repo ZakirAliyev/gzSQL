@@ -37,3 +37,25 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
+
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-wasip1
+          rustup default stable
+      - name: Formatting
+        run: cargo fmt --check
+        working-directory: demo
+      - name: Lint
+        run: cargo clippy --locked -- -D warnings
+        working-directory: demo
+      - name: Build
+        run: node site/build.mjs
+      - name: Try the demo
+        run: node site/test.mjs

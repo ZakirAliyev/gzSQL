@@ -1,0 +1,6 @@
+[build]
+target = "wasm32-wasip1"
+
+# Queries inside queries need more stack than the 1 MB that is usual there.
+[target.wasm32-wasip1]
+rustflags = ["-C", "link-arg=-zstack-size=16777216"]
