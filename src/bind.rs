@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::ast::{
     self, AggregateFunction, ColumnName, Expr, From, MathOp, OrderBy, QueryBody, SelectItem, SetOp,
@@ -14,6 +15,8 @@ use crate::error::{Error, Result};
 use crate::expr::{Bound, BoundSuffix, Nested, NoQueries, math_type};
 use crate::functions::{Function, Kind};
 use crate::group::{Aggregate, Grouping};
+use crate::history;
+use crate::pager::{PageId, Version};
 use crate::parser::{MAX_QUERIES, parse_query};
 use crate::plan::{MAX_TABLES, Source, SourceKind};
 use crate::query::{Body, Branch, Columns, Plan, Query, Select};
@@ -69,8 +72,17 @@ impl Level {
 /// The body of a query, its ORDER BY, and its columns.
 type BoundBody = (Body, Vec<(Bound, bool)>, Columns);
 
+/// An old catalog, and its root.
+type Then = (PageId, Arc<Catalog>);
+
 pub struct Binder<'a> {
-    catalog: &'a Catalog,
+    now_catalog: &'a Catalog,
+    /// Where to look up old versions. It must stay while the query runs.
+    pub version: Option<Arc<Version>>,
+    /// What is used instead of `now_catalog` at this place, inside an old view.
+    then: Option<Then>,
+    /// The old versions so far, by the time that was asked for.
+    past: HashMap<i64, Then>,
     /// What the user may read. Inside a view it is everything.
     access: Access<'a>,
     /// What NOW() gives.
@@ -84,7 +96,7 @@ pub struct Binder<'a> {
     /// The names given by WITH; later ones hide earlier ones.
     named: Vec<(String, Rc<Query>)>,
     /// The views used so far. Each is bound once, however often it is used.
-    views: HashMap<String, Rc<Query>>,
+    views: HashMap<(Option<PageId>, String), Rc<Query>>,
     /// Queries around this place, also those of views.
     depth: usize,
 }
@@ -92,7 +104,10 @@ pub struct Binder<'a> {
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, access: Access<'a>) -> Binder<'a> {
         Binder {
-            catalog,
+            now_catalog: catalog,
+            version: None,
+            then: None,
+            past: HashMap::new(),
             access,
             now: datetime::now(),
             parameters: None,
@@ -101,6 +116,44 @@ impl<'a> Binder<'a> {
             views: HashMap::new(),
             depth: 0,
         }
+    }
+
+    fn catalog(&self) -> &Catalog {
+        match &self.then {
+            Some((_, catalog)) => catalog,
+            None => self.now_catalog,
+        }
+    }
+
+    /// Finds the version that an AS OF means. `None` while a statement is only
+    /// described and the time is a parameter.
+    fn version_at(&mut self, as_of: &Expr) -> Result<Option<Then>> {
+        // It cannot use columns, as it is the same for the whole table.
+        let levels = std::mem::take(&mut self.levels);
+        let bound = self.bind(as_of);
+        self.levels = levels;
+        let (bound, data_type) = bound?;
+        self.note(as_of, Some(DataType::Timestamp));
+        let is_time = |t| matches!(t, DataType::Date | DataType::Timestamp | DataType::Text);
+        if let Some(wrong) = data_type.filter(|t| !is_time(*t)) {
+            return Err(Error::Query(format!("AS OF needs a time, got {wrong}")));
+        }
+        let value = bound.eval(&[], &mut NoQueries)?;
+        let time = match value.cast(DataType::Timestamp, None)? {
+            Value::Timestamp(time) => time,
+            _ if self.parameters.is_some() => return Ok(None),
+            _ => return Err(Error::Query("AS OF needs a time, got NULL".into())),
+        };
+        if let Some(known) = self.past.get(&time) {
+            return Ok(Some(known.clone()));
+        }
+        let Some(version) = &self.version else {
+            return Err(Error::Query("AS OF cannot be used here".into()));
+        };
+        let (root, catalog) = history::catalog_at(version, time)?;
+        let found = (root, Arc::new(catalog));
+        self.past.insert(time, found.clone());
+        Ok(Some(found))
     }
 
     /// Makes the columns of one table known, for statements that are not
@@ -472,15 +525,29 @@ impl<'a> Binder<'a> {
             }
             From::Name(name) => {
                 let mut named = self.named.iter().rev();
-                if let Some((_, query)) = named.find(|(known, _)| known == name) {
+                let query = named.find(|(known, _)| known == name);
+                if let Some((_, query)) = query
+                    && table.as_of.is_none()
+                {
                     nested(query, true)
-                } else if let Some(view) = self.catalog.views.get(name) {
-                    self.access.check(Right::Select, view.id, name)?;
-                    nested(&self.view(name)?, false)
                 } else {
-                    let table = self.catalog.table(name)?;
-                    self.access.check(Right::Select, table.id, name)?;
-                    SourceKind::Table(table.clone())
+                    let around = self.then.clone();
+                    if let Some(as_of) = &table.as_of
+                        && let Some(then) = self.version_at(as_of)?
+                    {
+                        self.then = Some(then);
+                    }
+                    // The rights are those of now.
+                    let kind = if let Some(view) = self.catalog().views.get(name) {
+                        self.access.check(Right::Select, view.id, name)?;
+                        nested(&self.view(name)?, false)
+                    } else {
+                        let table = self.catalog().table(name)?;
+                        self.access.check(Right::Select, table.id, name)?;
+                        SourceKind::Table(table.clone())
+                    };
+                    self.then = around;
+                    kind
                 }
             }
         };
@@ -493,10 +560,11 @@ impl<'a> Binder<'a> {
 
     /// Binds a view, unless that was done before.
     pub fn view(&mut self, name: &str) -> Result<Rc<Query>> {
-        if let Some(query) = self.views.get(name) {
+        let key = (self.then.as_ref().map(|then| then.0), name.to_string());
+        if let Some(query) = self.views.get(&key) {
             return Ok(query.clone());
         }
-        let Some(view) = self.catalog.views.get(name) else {
+        let Some(view) = self.catalog().views.get(name).cloned() else {
             return Err(Error::Query(format!("no view \"{name}\"")));
         };
         // Nothing of the query around it is visible inside.
@@ -512,7 +580,7 @@ impl<'a> Binder<'a> {
         self.levels = levels;
         self.named = named;
         self.access = access;
-        self.views.insert(name.to_string(), bound.query.clone());
+        self.views.insert(key, bound.query.clone());
         Ok(bound.query)
     }
 

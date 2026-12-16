@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use gzsql::disk::Disk;
 use gzsql::engine::{Database, Output};
 use gzsql::parser::parse;
+use gzsql::users::Role;
 use gzsql::value::Value;
 
 /// A copy is the same disk.
@@ -97,5 +98,18 @@ pub fn random(mut seed: u64) -> impl FnMut(u64) -> u64 {
         seed ^= seed >> 7;
         seed ^= seed << 17;
         seed % limit
+    }
+}
+
+/// The role of a user who has logged in.
+pub fn role(db: &Database, name: &str) -> Role {
+    // What a connection gets once it is logged in is made by the server, so
+    // look at the description instead.
+    let text = format!("{:?}", db.users()[name]);
+    let stamp = text.split("stamp: ").nth(1).unwrap();
+    let stamp = stamp.split(',').next().unwrap().parse().unwrap();
+    Role::User {
+        name: name.into(),
+        stamp,
     }
 }

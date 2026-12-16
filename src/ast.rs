@@ -170,6 +170,8 @@ pub enum Statement {
     Show(Show),
     /// Writes a copy of the last saved state to a new file.
     Backup(String),
+    /// For how many microseconds old versions are kept; see `history`.
+    KeepHistory(i64),
     /// Makes the file as small as possible.
     Vacuum,
     /// Forgets a prepared statement, or all. Only the PostgreSQL protocol has
@@ -181,6 +183,7 @@ pub enum Statement {
 pub enum Show {
     Tables,
     Users,
+    History,
 }
 
 impl Statement {
@@ -280,6 +283,8 @@ pub enum SelectItem {
 pub struct TableName {
     pub table: From,
     pub alias: String,
+    /// `AS OF` when. Only for a table or a view.
+    pub as_of: Option<Expr>,
 }
 
 #[derive(Debug, PartialEq)]

@@ -7,10 +7,11 @@ use crate::ast::{
     Select, SelectItem, SetOp, Show, Statement, Suffix, TableChange, TableName, Window,
     WindowFunction, With,
 };
-use crate::datetime::Part;
+use crate::datetime::{Part, Unit};
 use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::functions::Function;
+use crate::history;
 use crate::lexer::{Token, tokenize};
 use crate::users::Right;
 use crate::value::{DataType, DecimalSize, Value};
@@ -152,8 +153,10 @@ impl<'a> Parser<'a> {
                 Ok(Statement::Show(Show::Tables))
             } else if self.eat_word("users") {
                 Ok(Statement::Show(Show::Users))
+            } else if self.eat_word("history") {
+                Ok(Statement::Show(Show::History))
             } else {
-                Err(self.unexpected("TABLES or USERS"))
+                Err(self.unexpected("TABLES, USERS or HISTORY"))
             }
         } else if self.eat_word("deallocate") {
             self.eat_word("prepare");
@@ -168,6 +171,8 @@ impl<'a> Parser<'a> {
             let path = path.clone();
             self.pos += 1;
             Ok(Statement::Backup(path))
+        } else if self.eat_word("keep") {
+            self.keep_history()
         } else if self.eat_word("vacuum") {
             Ok(Statement::Vacuum)
         } else if self.eat_word("insert") {
@@ -266,6 +271,38 @@ impl<'a> Parser<'a> {
             keys,
             if_not_exists,
         })
+    }
+
+    /// Reads what follows KEEP: `NO HISTORY`, `HISTORY FOREVER` or
+    /// `HISTORY FOR 7 DAYS`.
+    fn keep_history(&mut self) -> Result<Statement> {
+        let is_none = self.eat_word("no");
+        self.expect_word("history")?;
+        if is_none {
+            return Ok(Statement::KeepHistory(0));
+        }
+        if self.eat_word("forever") {
+            return Ok(Statement::KeepHistory(history::FOREVER));
+        }
+        self.expect_word("for")?;
+        let count = match self.peek() {
+            Some(Token::Number(digits)) => digits.parse::<i64>().ok().filter(|n| *n > 0),
+            _ => None,
+        };
+        let count = count.ok_or_else(|| self.unexpected("a whole number above 0"))?;
+        self.pos += 1;
+        let unit = match self.peek() {
+            Some(Token::Word(word)) => {
+                let word = word.to_lowercase();
+                Unit::parse(word.strip_suffix('s').unwrap_or(&word)).and_then(Unit::micros)
+            }
+            _ => None,
+        };
+        let unit = unit.ok_or_else(|| self.unexpected("SECONDS, MINUTES, HOURS, DAYS or WEEKS"))?;
+        self.pos += 1;
+        let keep = count.checked_mul(unit).filter(|n| *n < history::FOREVER);
+        let keep = keep.ok_or_else(|| Error::Syntax("so long is FOREVER".into()))?;
+        Ok(Statement::KeepHistory(keep))
     }
 
     fn create_view(&mut self) -> Result<Statement> {
@@ -827,9 +864,18 @@ impl<'a> Parser<'a> {
                 Error::Syntax("a query in FROM needs a name: (SELECT ...) AS name".into())
             })?;
             let table = From::Query(query);
-            return Ok(TableName { table, alias });
+            return Ok(TableName {
+                table,
+                alias,
+                as_of: None,
+            });
         }
         let table = self.name()?;
+        let mut as_of = None;
+        if self.peek_word(0, "as") && self.peek_word(1, "of") {
+            self.pos += 2;
+            as_of = Some(self.or_expr()?);
+        }
         let has_alias = self.eat_word("as")
             || match self.peek() {
                 Some(Token::QuotedName(_)) => true,
@@ -842,7 +888,11 @@ impl<'a> Parser<'a> {
             table.clone()
         };
         let table = From::Name(table);
-        Ok(TableName { table, alias })
+        Ok(TableName {
+            table,
+            alias,
+            as_of,
+        })
     }
 
     fn column_name(&mut self) -> Result<ColumnName> {

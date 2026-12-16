@@ -29,8 +29,8 @@ use crate::catalog::{
 };
 use crate::changes::{Changes, check_references, missing_entry, not_unique};
 use crate::codec::{
-    MAX_INDEX_COLUMNS, Stored, decode_id, decode_row, decode_stored, decode_used, encode_row,
-    encode_table, encode_user, encode_view, entry_key, is_cut, split_entry, text_limit,
+    MAX_INDEX_COLUMNS, decode_id, decode_row, decode_used, encode_row, encode_table, encode_user,
+    encode_view, entry_key, is_cut, split_entry, text_limit,
 };
 use crate::compact;
 use crate::describe::{self, Description};
@@ -38,6 +38,7 @@ use crate::disk::{Disk, FileDisk};
 use crate::error::{Error, Result};
 use crate::exec::{matching_ids, read_row};
 use crate::expr::{Bound, NoQueries};
+use crate::history;
 use crate::login::{self, Verifier};
 use crate::pager::{NONE, PageId, Pager, Version};
 use crate::parser::parse;
@@ -75,6 +76,7 @@ pub enum Output {
     Deallocated,
     BackedUp,
     Vacuumed,
+    HistorySet,
     /// IF EXISTS or IF NOT EXISTS left nothing to do. Holds what would have
     /// been done, such as "DROP TABLE".
     Skipped(&'static str),
@@ -110,6 +112,7 @@ impl Output {
             Output::Deallocated => ("DEALLOCATE", None),
             Output::BackedUp => ("BACKUP", None),
             Output::Vacuumed => ("VACUUM", None),
+            Output::HistorySet => ("KEEP HISTORY", None),
             Output::Skipped(_) => ("SKIPPED", None),
             Output::Inserted(n) => ("INSERT", Some(*n)),
             Output::Updated(n) => ("UPDATE", Some(*n)),
@@ -175,7 +178,8 @@ impl Snapshot {
         declared: &[Option<DataType>],
     ) -> Result<Description> {
         let access = self.catalog.access(role.for_statement(statement))?;
-        describe::describe(&self.catalog, access, statement, declared)
+        let version = self.version.clone();
+        describe::describe(&self.catalog, access, statement, declared, version)
     }
 
     pub fn users(&self) -> &BTreeMap<String, Arc<User>> {
@@ -190,9 +194,18 @@ impl Snapshot {
         cancelled: Arc<AtomicBool>,
         receiver: &mut dyn Receiver,
     ) -> Result<()> {
-        let mut pager = self.version.reader(cancelled);
         let access = self.catalog.access(role)?;
-        run_query(&mut pager, &self.catalog, access, statement, receiver)
+        let mut binder = Binder::new(&self.catalog, access);
+        binder.version = Some(self.version.clone());
+        let mut pager = self.version.reader(cancelled);
+        run_query(
+            &mut pager,
+            &self.catalog,
+            access,
+            binder,
+            statement,
+            receiver,
+        )
     }
 
     /// Writes a copy to a new file, with only what is needed. Setting
@@ -207,12 +220,13 @@ fn run_query(
     pager: &mut Pager,
     catalog: &Catalog,
     access: Access,
+    mut binder: Binder,
     statement: &Statement,
     receiver: &mut dyn Receiver,
 ) -> Result<()> {
     if let Statement::Show(what) = statement {
         let _ = receiver.columns(show::columns(*what));
-        for row in show::rows(*what, catalog, access) {
+        for row in show::rows(*what, pager, catalog, access)? {
             let _ = receiver.row(row);
         }
         return Ok(());
@@ -220,7 +234,7 @@ fn run_query(
     let (Statement::Select(query) | Statement::Explain(query)) = statement else {
         return Err(Error::Query("this is not a query".into()));
     };
-    let query = Binder::new(catalog, access).bind_query(query)?;
+    let query = binder.bind_query(query)?;
     if let Statement::Explain(_) = statement {
         let lines = query::explain(pager, &query)?;
         let _ = receiver.columns(vec![("plan".into(), DataType::Text)]);
@@ -251,16 +265,9 @@ impl Database {
 
     pub fn with_disk(disk: Box<dyn Disk>, cache_pages: usize) -> Result<Database> {
         let mut pager = Pager::open(disk, cache_pages)?;
-        let mut catalog = Catalog::default();
         let root = pager.catalog_root();
-        let mut cursor = Cursor::seek(&mut pager, root, &[])?;
-        while let Some((key, value)) = cursor.next(&mut pager)? {
-            match decode_stored(decode_id(&key)?, &value)? {
-                Stored::Table(name, table) => drop(catalog.tables.insert(name, Arc::new(table))),
-                Stored::View(name, view) => drop(catalog.views.insert(name, Arc::new(view))),
-                Stored::User(name, user) => drop(catalog.users.insert(name, Arc::new(user))),
-            }
-        }
+        let mut catalog = Catalog::load(&mut pager, root)?;
+        catalog.last_id = pager.state().last_id;
         Ok(Database {
             pager,
             catalog: Arc::new(catalog),
@@ -427,6 +434,12 @@ impl Database {
                 snapshot.back_up(&self.role, Path::new(&path), cancelled)?;
                 Ok(Output::BackedUp)
             }
+            Statement::KeepHistory(keep) => {
+                self.check_no_transaction("KEEP HISTORY")?;
+                let set = history::set_keep(&mut self.pager, keep);
+                set.inspect_err(|_| self.pager.rollback())?;
+                Ok(Output::HistorySet)
+            }
             Statement::Vacuum => self.vacuum(&mut |_| {}),
             Statement::Deallocate(_) => Err(Error::Query(
                 "only connections of PostgreSQL clients have prepared statements".into(),
@@ -469,11 +482,20 @@ impl Database {
         self.catalog.access(&self.role)
     }
 
+    fn binder(&self) -> Result<Binder<'_>> {
+        let mut binder = Binder::new(&self.catalog, self.access()?);
+        binder.version = Some(self.pager.version());
+        Ok(binder)
+    }
+
     /// Runs SELECT, EXPLAIN or SHOW without keeping the whole result in memory. It
     /// sees the changes of the open transaction.
     pub fn query(&mut self, statement: &Statement, receiver: &mut dyn Receiver) -> Result<()> {
         let access = self.catalog.access(&self.role)?;
-        run_query(&mut self.pager, &self.catalog, access, statement, receiver)
+        let mut binder = Binder::new(&self.catalog, access);
+        binder.version = Some(self.pager.version());
+        let pager = &mut self.pager;
+        run_query(pager, &self.catalog, access, binder, statement, receiver)
     }
 
     /// Sorting more than this many bytes of rows uses temporary files.
@@ -503,7 +525,8 @@ impl Database {
         declared: &[Option<DataType>],
     ) -> Result<Description> {
         let access = self.catalog.access(self.role.for_statement(statement))?;
-        describe::describe(&self.catalog, access, statement, declared)
+        let version = self.pager.version();
+        describe::describe(&self.catalog, access, statement, declared, version)
     }
 
     /// Set this to true from any thread to stop the running statement. It must
@@ -624,7 +647,10 @@ impl Database {
         // Binding finds mistakes now and not at the first use.
         let mut catalog = Catalog::clone(&self.catalog);
         catalog.views.insert(name.clone(), Arc::new(view.clone()));
-        Binder::new(&catalog, Access::All).view(&name)?;
+        let mut binder = Binder::new(&catalog, Access::All);
+        binder.version = Some(self.pager.version());
+        binder.view(&name)?;
+        drop(binder);
         self.save(|pager, root| {
             let description = encode_view(&name, &view);
             btree::insert(pager, root, &id.to_be_bytes(), &description)
@@ -645,6 +671,7 @@ impl Database {
             btree::delete(pager, root, &id.to_be_bytes())
         })?;
         let catalog = Arc::make_mut(&mut self.catalog);
+        catalog.last_id = catalog.last_id();
         catalog.views.remove(name);
         catalog.users.extend(users);
         Ok(Output::ViewDropped)
@@ -760,6 +787,7 @@ impl Database {
             btree::delete(pager, catalog, &table.id.to_be_bytes())
         })?;
         let catalog = Arc::make_mut(&mut self.catalog);
+        catalog.last_id = catalog.last_id();
         catalog.tables.remove(name);
         catalog.users.extend(users);
         Ok(Output::TableDropped)
@@ -809,7 +837,9 @@ impl Database {
         let id = self.catalog.user(name)?.id;
         self.check_not_last_superuser(name)?;
         self.save(|pager, root| btree::delete(pager, root, &id.to_be_bytes()))?;
-        Arc::make_mut(&mut self.catalog).users.remove(name);
+        let catalog = Arc::make_mut(&mut self.catalog);
+        catalog.last_id = catalog.last_id();
+        catalog.users.remove(name);
         Ok(Output::UserDropped)
     }
 
@@ -856,8 +886,8 @@ impl Database {
         })
     }
 
-    /// The users who have rights on a table or view, without these rights. Its
-    /// number will be used again, so they must go together with it.
+    /// The users who have rights on a table or view, without these rights,
+    /// for when it is dropped.
     fn users_without(&self, id: u64) -> Vec<(String, Arc<User>)> {
         let users = self.catalog.users.iter();
         let users = users.filter(|(_, user)| user.rights.contains_key(&id));
@@ -1043,7 +1073,7 @@ impl Database {
                 "expected {expected} values, got {count}"
             )))
         };
-        let mut binder = Binder::new(&self.catalog, self.access()?);
+        let mut binder = self.binder()?;
         let source = match rows {
             NewRows::Values(rows) => {
                 let mut bound = Vec::new();
@@ -1072,6 +1102,8 @@ impl Database {
             None => None,
             Some(items) => Some(binder.output(items)?),
         };
+
+        drop(binder); // it holds on to the last version
 
         let mut count = 0;
         let mut returned = Vec::new();
@@ -1133,7 +1165,7 @@ impl Database {
         access.check(Right::Update, table.id, table_name)?;
         let filter = self.bind_filter(filter, table_name, &table)?;
         reject_duplicates(changes.iter().map(|(name, _)| name.as_str()))?;
-        let mut binder = Binder::new(&self.catalog, self.access()?);
+        let mut binder = self.binder()?;
         binder.use_table(table_name, &table);
         let mut new_values = Vec::new();
         for (name, expr) in &changes {
@@ -1145,6 +1177,7 @@ impl Database {
             }
             new_values.push((i, expr));
         }
+        drop(binder); // it holds on to the last version
 
         let mut count = 0;
         self.write(|pager, changes| {
@@ -1182,7 +1215,7 @@ impl Database {
         let Some(filter) = filter else {
             return Ok(Vec::new());
         };
-        let mut binder = Binder::new(&self.catalog, self.access()?);
+        let mut binder = self.binder()?;
         binder.use_table(name, table);
         let filter = binder.bind_bool(&filter)?;
         // How many rows it finds tells what is in them.
@@ -1198,6 +1231,11 @@ impl Database {
     pub fn vacuum(&mut self, saved: &mut dyn FnMut(&Database)) -> Result<Output> {
         self.access()?.check_superuser()?;
         self.check_no_transaction("VACUUM")?;
+        if self.pager.state().keep > 0 {
+            return Err(Error::Query(
+                "VACUUM cannot move the history; KEEP NO HISTORY deletes it".into(),
+            ));
+        }
         // First out of the way, then to the front.
         for leave_front in [true, false] {
             self.pager.wait_for_readers(MAX_READER_WAIT)?;
@@ -1240,17 +1278,13 @@ impl Database {
         }
         let pager = &mut self.pager;
         let mut used = Vec::new();
-        let tables = self.catalog.tables.values();
-        let roots = tables.flat_map(|table| {
-            let indexes = table.indexes.iter().map(|index| index.root);
-            indexes.chain([table.root])
-        });
-        for root in roots.chain([self.catalog_root]) {
+        for root in self.catalog.roots().into_iter().chain([self.catalog_root]) {
             btree::visit_pages(pager, root, &mut |id| {
                 used.push(id);
-                Ok(())
+                Ok(true)
             })?;
         }
+        history::check(pager, &mut used)?;
         let pages = pager.check_pages(&used)?;
         for table in self.catalog.tables.values() {
             check_references(pager, &self.catalog, table)?;
@@ -1316,7 +1350,8 @@ impl Database {
         let before = self.end_transaction()?;
         // Any change moves the catalog's root, so the same root means no change.
         if self.catalog_root != self.pager.catalog_root()
-            && let Err(e) = self.pager.commit(self.catalog_root)
+            && let Err(e) =
+                history::commit(&mut self.pager, self.catalog_root, self.catalog.last_id())
         {
             self.restore(before);
             return Err(e);
@@ -1413,7 +1448,7 @@ impl Database {
         let done = work(pager, &mut catalog).inspect_err(|_| pager.undo_statement())?;
         if self.before_begin.is_some() {
             pager.finish_statement();
-        } else if let Err(e) = pager.commit(catalog) {
+        } else if let Err(e) = history::commit(pager, catalog, self.catalog.last_id()) {
             pager.rollback();
             return Err(e);
         }

@@ -4,9 +4,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::ast::{Column, Default, IndexKind, OnDelete};
+use crate::btree::Cursor;
+use crate::codec::{Stored, decode_id, decode_stored};
 use crate::datetime;
 use crate::error::{Error, Result};
-use crate::pager::PageId;
+use crate::pager::{PageId, Pager};
 use crate::users::User;
 use crate::value::{DataType, Value};
 
@@ -58,6 +60,8 @@ pub struct Catalog {
     pub tables: BTreeMap<String, Arc<Table>>,
     pub views: BTreeMap<String, Arc<StoredView>>,
     pub users: BTreeMap<String, Arc<User>>,
+    /// The largest number that something dropped has had, or more.
+    pub(crate) last_id: u64,
 }
 
 impl Catalog {
@@ -75,11 +79,42 @@ impl Catalog {
         self.tables.iter().find(|(_, table)| table.id == id)
     }
 
-    pub fn next_id(&self) -> u64 {
+    /// Reads what is stored in a tree.
+    pub fn load(pager: &mut Pager, root: PageId) -> Result<Catalog> {
+        let mut catalog = Catalog::default();
+        let mut cursor = Cursor::seek(pager, root, &[])?;
+        while let Some((key, value)) = cursor.next(pager)? {
+            match decode_stored(decode_id(&key)?, &value)? {
+                Stored::Table(name, table) => drop(catalog.tables.insert(name, Arc::new(table))),
+                Stored::View(name, view) => drop(catalog.views.insert(name, Arc::new(view))),
+                Stored::User(name, user) => drop(catalog.users.insert(name, Arc::new(user))),
+            }
+        }
+        Ok(catalog)
+    }
+
+    /// The roots of all tables and indexes.
+    pub(crate) fn roots(&self) -> Vec<PageId> {
+        let tables = self.tables.values();
+        let roots = tables.flat_map(|table| {
+            let indexes = table.indexes.iter().map(|index| index.root);
+            indexes.chain([table.root])
+        });
+        roots.collect()
+    }
+
+    /// The largest number in use, or used before. No number is used twice, or a
+    /// right on a new table could open an old one in the history.
+    pub fn last_id(&self) -> u64 {
         let tables = self.tables.values().map(|t| t.id);
         let views = self.views.values().map(|v| v.id);
         let users = self.users.values().map(|u| u.id);
-        tables.chain(views).chain(users).max().unwrap_or(0) + 1
+        let used = tables.chain(views).chain(users).max();
+        used.unwrap_or(0).max(self.last_id)
+    }
+
+    pub fn next_id(&self) -> u64 {
+        self.last_id() + 1
     }
 
     pub fn check_is_new(&self, name: &str) -> Result<()> {

@@ -407,16 +407,16 @@ impl Builder {
     }
 }
 
-/// Calls `visit` with every page of a tree.
+/// Calls `visit` with every page of a tree. It says whether to go on with the
+/// pages below or behind it.
 pub fn visit_pages(
     pager: &mut Pager,
     id: PageId,
-    visit: &mut dyn FnMut(PageId) -> Result<()>,
+    visit: &mut dyn FnMut(PageId) -> Result<bool>,
 ) -> Result<()> {
-    if id == NONE {
+    if id == NONE || !visit(id)? {
         return Ok(());
     }
-    visit(id)?;
     let node = Node::read(pager, id)?;
     for i in 0..node.count() {
         if !node.is_leaf() {
@@ -424,8 +424,7 @@ pub fn visit_pages(
             continue;
         }
         let mut next = overflow_of(&node, i);
-        while next != NONE {
-            visit(next)?;
+        while next != NONE && visit(next)? {
             next = read_overflow(pager, next)?.1;
         }
     }

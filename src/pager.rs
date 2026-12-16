@@ -11,7 +11,8 @@
 //!
 //! ```text
 //! page 0, 1  two copies of the header: magic, commit number, page count,
-//!            catalog root, first free-list page, CRC
+//!            catalog root, first free-list page, root of the history, time,
+//!            how long to keep history, last number in the catalog, CRC
 //! page 2..   CRC (u32) | kind (u8) | unused (u8) | count (u16) | content
 //! ```
 //!
@@ -40,9 +41,12 @@ pub const KIND_INNER: u8 = 2;
 pub const KIND_OVERFLOW: u8 = 3;
 const KIND_FREE_LIST: u8 = 4;
 
-const MAGIC: &[u8; 8] = b"GZSQL002";
+const MAGIC: &[u8; 8] = b"GZSQL003";
+/// Up to version 0.12. The header ended after the free list.
+const MAGIC_2: &[u8; 8] = b"GZSQL002";
 const OLD_MAGIC: &[u8; 8] = b"GZSQL001";
-const HEADER_CRC_AT: usize = 28;
+const HEADER_CRC_AT: usize = 56;
+const HEADER_CRC_AT_2: usize = 28;
 
 /// A free-list page holds the next page's number at 8, then free page numbers.
 const FREE_IDS_AT: usize = 12;
@@ -52,15 +56,35 @@ const FREE_IDS_PER_PAGE: usize = (PAGE_SIZE - FREE_IDS_AT) / 4;
 struct Header {
     commit: u64,
     page_count: u32,
-    catalog_root: PageId,
     free_list: PageId,
+    state: State,
+}
+
+/// What a commit saves in the header for the layers above.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct State {
+    pub catalog_root: PageId,
+    /// See `history`.
+    pub history_root: PageId,
+    /// Since when the data is as it is, or 0 if that is not known.
+    pub time: i64,
+    /// For how many microseconds old versions are kept.
+    pub keep: i64,
+    /// The largest number that a table, view or user has had.
+    pub last_id: u64,
 }
 
 const EMPTY: Header = Header {
     commit: 0,
     page_count: FIRST_PAGE,
-    catalog_root: NONE,
     free_list: NONE,
+    state: State {
+        catalog_root: NONE,
+        history_root: NONE,
+        time: 0,
+        keep: 0,
+        last_id: 0,
+    },
 };
 
 /// The file and the pages of it in memory, shared by all threads.
@@ -104,10 +128,6 @@ impl Version {
         pager.cancelled = cancelled;
         pager.version = Some(self.clone());
         pager
-    }
-
-    pub fn catalog_root(&self) -> PageId {
-        self.header.catalog_root
     }
 
     /// Grows with every commit.
@@ -248,7 +268,12 @@ impl Pager {
     }
 
     pub fn catalog_root(&self) -> PageId {
-        self.header.catalog_root
+        self.header.state.catalog_root
+    }
+
+    /// What the last commit saved.
+    pub fn state(&self) -> State {
+        self.header.state
     }
 
     /// How many pages were asked for so far, from the cache or the disk.
@@ -447,9 +472,30 @@ impl Pager {
         }
     }
 
+    /// Takes the pages that the last saved version needs and the next one does
+    /// not. Whoever takes them must see to it that they become free some day.
+    pub fn take_given_up(&mut self) -> Vec<PageId> {
+        self.finish_statement();
+        std::mem::take(&mut self.freed)
+    }
+
+    /// Makes such pages free once the next commit has succeeded.
+    pub fn free_after_commit(&mut self, pages: impl IntoIterator<Item = PageId>) {
+        self.freed.extend(pages);
+    }
+
+    /// Commits without a change of anything but the catalog.
+    pub fn commit(&mut self, catalog_root: PageId) -> Result<()> {
+        let state = self.header.state;
+        self.commit_state(State {
+            catalog_root,
+            ..state
+        })
+    }
+
     /// Makes all changes since the last commit permanent. After an error the
     /// caller must call `rollback`.
-    pub fn commit(&mut self, catalog_root: PageId) -> Result<()> {
+    pub fn commit_state(&mut self, state: State) -> Result<()> {
         self.check_not_broken()?;
         self.finish_statement();
         let free_list_pages = self.write_free_list()?;
@@ -464,8 +510,8 @@ impl Pager {
         let header = Header {
             commit: self.header.commit + 1,
             page_count: self.page_count,
-            catalog_root,
             free_list: free_list_pages.first().copied().unwrap_or(NONE),
+            state,
         };
         self.broken = true; // until everything below has worked
         // This sync also covers copy 1 of the previous header, so one good
@@ -539,7 +585,7 @@ impl Pager {
         self.free.drain(..count);
         self.page_count -= count as u32;
         self.cut = Some(self.page_count);
-        self.commit(self.header.catalog_root)?;
+        self.commit(self.catalog_root())?;
         // No header and no version knows the pages behind the end any more.
         let end = offset(self.page_count);
         if self.store.disk.len()? > end {
@@ -678,7 +724,7 @@ impl Pager {
             None if is_unfinished_new_file(&start, len) => {
                 return Err(Error::Corrupt("the file is empty".into()));
             }
-            None if start.starts_with(MAGIC) => {
+            None if start.starts_with(MAGIC) || start.starts_with(MAGIC_2) => {
                 return Err(Error::Corrupt("both copies of the header are bad".into()));
             }
             None => return Err(Error::Corrupt("this is not a gzSQL file".into())),
@@ -715,21 +761,47 @@ fn encode_header(header: &Header) -> Page {
     page[..8].copy_from_slice(MAGIC);
     page[8..16].copy_from_slice(&header.commit.to_le_bytes());
     put_u32(&mut page, 16, header.page_count);
-    put_u32(&mut page, 20, header.catalog_root);
+    let state = &header.state;
+    put_u32(&mut page, 20, state.catalog_root);
     put_u32(&mut page, 24, header.free_list);
+    put_u32(&mut page, 28, state.history_root);
+    page[32..40].copy_from_slice(&state.time.to_le_bytes());
+    page[40..48].copy_from_slice(&state.keep.to_le_bytes());
+    page[48..56].copy_from_slice(&state.last_id.to_le_bytes());
     let crc = crc32(&[&page[..HEADER_CRC_AT]]);
     put_u32(&mut page, HEADER_CRC_AT, crc);
     page
 }
 
 fn decode_header(bytes: &[u8]) -> Option<Header> {
-    let valid = bytes.starts_with(MAGIC)
-        && crc32(&[&bytes[..HEADER_CRC_AT]]) == get_u32(bytes, HEADER_CRC_AT);
-    valid.then(|| Header {
-        commit: u64::from(get_u32(bytes, 8)) | u64::from(get_u32(bytes, 12)) << 32,
-        page_count: get_u32(bytes, 16),
+    let is_old = bytes.starts_with(MAGIC_2);
+    let crc_at = if is_old {
+        HEADER_CRC_AT_2
+    } else {
+        HEADER_CRC_AT
+    };
+    let valid = (is_old || bytes.starts_with(MAGIC))
+        && crc32(&[&bytes[..crc_at]]) == get_u32(bytes, crc_at);
+    let long = |at| u64::from(get_u32(bytes, at)) | u64::from(get_u32(bytes, at + 4)) << 32;
+    let state = State {
         catalog_root: get_u32(bytes, 20),
+        ..EMPTY.state
+    };
+    valid.then(|| Header {
+        commit: long(8),
+        page_count: get_u32(bytes, 16),
         free_list: get_u32(bytes, 24),
+        state: if is_old {
+            state
+        } else {
+            State {
+                history_root: get_u32(bytes, 28),
+                time: long(32) as i64,
+                keep: long(40) as i64,
+                last_id: long(48),
+                ..state
+            }
+        },
     })
 }
 
@@ -855,8 +927,14 @@ mod tests {
         let header = Header {
             commit: u64::MAX - 5,
             page_count: 9,
-            catalog_root: 7,
             free_list: 8,
+            state: State {
+                catalog_root: 7,
+                history_root: 6,
+                time: -5,
+                keep: i64::MAX,
+                last_id: u64::MAX - 4,
+            },
         };
         assert_eq!(decode_header(&encode_header(&header)), Some(header));
     }

@@ -220,6 +220,14 @@ impl Unit {
         })
     }
 
+    /// `None` for a month and more, which are not always equally long.
+    pub fn micros(self) -> Option<i64> {
+        match self.length() {
+            Length::Micros(length) => Some(length),
+            Length::Months(_) => None,
+        }
+    }
+
     /// Whether it is shorter than a day, so that a date cannot use it.
     pub fn is_time(self) -> bool {
         matches!(self, Unit::Second | Unit::Minute | Unit::Hour)

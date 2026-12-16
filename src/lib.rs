@@ -14,6 +14,8 @@
 //! `engine::Snapshot` is a saved version of the database that other threads can read
 //! while it changes. `server` gives one to every query.
 //!
+//! `history` keeps old versions, which `bind` looks up for `AS OF`.
+//!
 //! `compact` writes all data anew without gaps, for BACKUP and VACUUM.
 //!
 //! `server` hears two protocols on one port: `connection` speaks that of PostgreSQL
@@ -41,6 +43,7 @@ pub mod exec;
 pub mod expr;
 pub mod functions;
 pub mod group;
+pub mod history;
 pub mod json;
 pub mod lexer;
 pub mod login;

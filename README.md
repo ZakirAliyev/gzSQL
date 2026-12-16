@@ -12,8 +12,8 @@
 A small SQL database written from scratch in Rust, with no dependencies.
 
 It has its own SQL parser, B+Tree storage, crash-safe transactions, a query
-planner, users with passwords and rights, backups while it is in use, and a server
-that its own client and those of PostgreSQL can connect to. It is made for learning how databases work: do
+planner, users with passwords and rights, backups while it is in use, queries on the
+data of an earlier time, and a server that its own client and those of PostgreSQL can connect to. It is made for learning how databases work: do
 not trust it with data you cannot lose.
 
 ## Run
@@ -53,14 +53,15 @@ cargo run --release -- restore copy.gzsql new.db
 - `UPDATE t SET col = value, ... [WHERE ...]` and `DELETE FROM t [WHERE ...]`
 - `BEGIN`, `COMMIT`, `ROLLBACK`
 - `CREATE USER`, `ALTER USER`, `DROP USER`, `GRANT`, `REVOKE`, see users below
-- `SHOW TABLES`, `SHOW USERS`
+- `SHOW TABLES`, `SHOW USERS`, `SHOW HISTORY`
+- `FROM t AS OF '2026-12-01'` and `KEEP HISTORY`, see looking back below
 - `BACKUP TO 'file'` and `VACUUM`, see backups below
 - Queries:
 
   ```sql
   [WITH name [(cols)] AS (query), ...]
   SELECT [DISTINCT] * | t.* | expr [AS name], ...
-  FROM t [[AS] alias]                    -- t is a table, a view or (query)
+  FROM t [AS OF time] [[AS] alias]       -- t is a table, a view or (query)
   [[INNER] JOIN | LEFT [OUTER] JOIN t2 [[AS] alias] ON ...] ...
   [WHERE ...]
   [GROUP BY expr, ...] [HAVING ...]
@@ -176,6 +177,33 @@ DROP USER aysel;
   them (not on Windows). This is also the way back in after a forgotten password.
 - Passwords are not stored, only what is needed to check them (SCRAM-SHA-256).
 
+### Looking back in time
+
+```sql
+KEEP HISTORY FOR 7 DAYS;                          -- or FOREVER; off at first
+SELECT * FROM users AS OF '2026-12-16 10:30';     -- the rows of that time, in UTC
+SELECT * FROM users AS OF DATE_ADD('hour', -1, NOW());
+
+-- Bring back what was deleted by mistake:
+INSERT INTO users SELECT * FROM users AS OF '2026-12-16 10:30'
+  WHERE id NOT IN (SELECT id FROM users);
+```
+
+- `AS OF` shows a table as it was after the last change saved until then, with the
+  columns and indexes of that time. Tables that were dropped or renamed since are
+  found under their old names. A view shows the tables of that time.
+- Each table in a query has its own `AS OF`, so a query can compare two times.
+- The history begins when `KEEP HISTORY` is run. A change of the time span counts at
+  once; what is older goes with the next changes. `KEEP NO HISTORY` deletes all of it.
+- **The file grows** by the pages that each change replaces, about 30 KB for a small
+  one. Many rows changed in one statement or transaction need far less than one by
+  one. `SHOW HISTORY` tells how much there is.
+- **Deleted data stays readable** in the file until its time is over.
+- Only a `SUPERUSER` can run `KEEP HISTORY` and `SHOW HISTORY`. For `AS OF` the rights
+  of now count, and they belong to a table and not to its name: only a `SUPERUSER`
+  can read tables that were dropped.
+- A backup contains no history, and `VACUUM` does not run while history is kept.
+
 ### Backups and the size of the file
 
 ```sql
@@ -275,6 +303,9 @@ checks types) to `query`, which uses `plan` (chooses how to read the tables),
   pages, then the header switches to the new version. A crash at any moment
   leaves either the old or the new version, and a statement is confirmed only
   after it is safely on disk.
+- **History** uses it too: an old version is there as long as its pages are not used
+  again. A B+Tree with the time of each version holds the root of its catalog and the
+  pages that become free when it is dropped.
 - **Transactions** use the same mechanism: the header switches at `COMMIT`.
   Without `BEGIN`, every statement is its own transaction. A statement that
   fails inside a transaction is undone alone, and the transaction stays open.
@@ -360,13 +391,16 @@ PostgreSQL. The second was tried with `psql` 16 and 18, `psycopg` 3 and `asyncpg
 - `ALTER TABLE ... ADD` and `DROP` write the whole table again. Rules of an
   existing column cannot be changed, except with `CREATE UNIQUE INDEX` and
   `DROP INDEX`.
+- If the clock of the computer is set back, changes get the time of the last one until
+  the clock has caught up.
 - The file gets smaller only with `VACUUM`. Without it, the space of deleted rows is
   used again by new ones.
 - One program at a time can open a file. Use the server to share a database.
 - Files made by version 0.1 cannot be opened. After a version has changed
   a file, older versions cannot open it.
 - `case` and `distinct` became reserved in 0.7, `current_date` and
-  `current_timestamp` in 0.8: write a column with such a name in double quotes.
+  `current_timestamp` in 0.8: write a column with such a name in double quotes. Since
+  0.13 the same is needed for a table alias `of` after `AS`.
 - There are no time zones, and an index cannot be made on a part of a JSON
   document or on the result of a function.
 

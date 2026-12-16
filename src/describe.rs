@@ -2,10 +2,13 @@
 //! and which columns does it return? Network clients ask this in advance. The
 //! types come from `Binder`, which also prepares statements to be run.
 
+use std::sync::Arc;
+
 use crate::ast::{NewRows, QueryBody, SelectItem, Statement};
 use crate::bind::Binder;
 use crate::catalog::{Catalog, column_index};
 use crate::error::Result;
+use crate::pager::Version;
 use crate::query::Columns;
 use crate::show;
 use crate::users::{Access, Right};
@@ -24,8 +27,10 @@ pub fn describe(
     access: Access,
     statement: &Statement,
     declared: &[Option<DataType>],
+    version: Arc<Version>,
 ) -> Result<Description> {
     let mut binder = Binder::new(catalog, access);
+    binder.version = Some(version);
     binder.parameters = Some(declared.to_vec());
     let columns = match statement {
         Statement::Select(query) => Some(binder.bind_query(query)?.columns.clone()),
@@ -126,6 +131,7 @@ pub fn describe(
         | Statement::Deallocate(_)
         | Statement::Backup(_)
         | Statement::Vacuum
+        | Statement::KeepHistory(_)
         | Statement::Begin
         | Statement::Commit
         | Statement::Rollback => None,

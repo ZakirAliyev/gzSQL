@@ -1,7 +1,10 @@
-//! SHOW TABLES and SHOW USERS.
+//! SHOW TABLES, SHOW USERS and SHOW HISTORY.
 
 use crate::ast::{Column, Default, IndexKind, OnDelete, Show};
 use crate::catalog::{Catalog, Index, Table};
+use crate::error::Result;
+use crate::history;
+use crate::pager::Pager;
 use crate::users::{Access, Rights};
 use crate::value::{DataType, Value};
 
@@ -14,18 +17,33 @@ pub fn columns(show: Show) -> Vec<(String, DataType)> {
             column("superuser", DataType::Bool),
             column("rights", DataType::Text),
         ],
+        Show::History => vec![
+            column("kept", DataType::Text),
+            column("since", DataType::Timestamp),
+            column("versions", DataType::Int),
+            column("bytes", DataType::Int),
+        ],
     }
 }
 
 /// Lists only what the user may know about.
-pub fn rows(show: Show, catalog: &Catalog, access: Access) -> Vec<Vec<Value>> {
-    match show {
+pub fn rows(
+    show: Show,
+    pager: &mut Pager,
+    catalog: &Catalog,
+    access: Access,
+) -> Result<Vec<Vec<Value>>> {
+    Ok(match show {
         Show::Tables => {
             let lines = tables(catalog, access).into_iter();
             lines.map(|line| vec![Value::Text(line)]).collect()
         }
         Show::Users => users(catalog, access),
-    }
+        Show::History => {
+            access.check_superuser()?;
+            vec![history::show(pager)?]
+        }
+    })
 }
 
 fn users(catalog: &Catalog, access: Access) -> Vec<Vec<Value>> {

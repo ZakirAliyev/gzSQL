@@ -72,6 +72,9 @@ End every SQL statement with ';'. It may span several lines.
   DROP USER aysel;
 
   BACKUP TO 'copy.gzsql';   write a copy to a new file; others can go on working
+  KEEP HISTORY FOR 7 DAYS;  from now on; also FOREVER, and KEEP NO HISTORY
+  SELECT * FROM users AS OF '2026-12-16 10:30';   the rows of that time (UTC)
+  SHOW HISTORY;
   VACUUM;                   make the file as small as possible
 
   .tables   list the tables with their columns and indexes, and the views
@@ -561,6 +564,7 @@ fn run_statement(out: &mut impl Write, place: &mut Place, sql: &str) -> Result<b
         "GRANT" => "Rights given.",
         "REVOKE" => "Rights taken.",
         "BACKUP" => "Backup written.",
+        "KEEP HISTORY" => "Saved how long history is kept.",
         "VACUUM" => "Free space given back.",
         "BEGIN" => "Transaction started.",
         "COMMIT" => "Transaction saved.",

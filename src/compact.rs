@@ -12,7 +12,7 @@ use crate::catalog::Catalog;
 use crate::codec::{encode_table, encode_user, encode_view};
 use crate::disk::FileDisk;
 use crate::error::{Error, Result};
-use crate::pager::{PageId, Pager};
+use crate::pager::{NONE, PageId, Pager, State};
 
 /// What a copy keeps in memory: 4 MB of pages.
 const COPY_PAGES: usize = 1024;
@@ -33,7 +33,11 @@ pub fn back_up(from: &mut Pager, catalog: &Catalog, path: &Path) -> Result<()> {
         builder.finish(&mut to)
     })?;
     let root = build_catalog(&mut to, &entries)?;
-    to.commit(root)?;
+    to.commit_state(State {
+        catalog_root: root,
+        history_root: NONE, // only the current version is copied
+        ..from.state()
+    })?;
     to.sync()?;
     drop(to); // closes the file
     check_is_new(path)?;

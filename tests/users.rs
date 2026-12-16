@@ -7,19 +7,7 @@ use gzsql::error::Error;
 use gzsql::parser::parse;
 use gzsql::users::Role;
 
-use common::{MemoryDisk, database, error, query};
-
-fn role(db: &Database, name: &str) -> Role {
-    // What a connection gets once it is logged in is made by the server, so
-    // look at the description instead.
-    let text = format!("{:?}", db.users()[name]);
-    let stamp = text.split("stamp: ").nth(1).unwrap();
-    let stamp = stamp.split(',').next().unwrap().parse().unwrap();
-    Role::User {
-        name: name.into(),
-        stamp,
-    }
-}
+use common::{MemoryDisk, database, error, query, role};
 
 /// Runs a statement in somebody's name.
 fn run_as(db: &mut Database, role: &Role, sql: &str) -> Result<Output, Error> {
@@ -280,7 +268,7 @@ fn users_have_rules() {
         ("GRANT DROP ON t TO root", "expected SELECT"),
         ("GRANT SELECT ON t FROM root", "expected TO"),
         ("REVOKE SELECT ON t TO root", "expected FROM"),
-        ("SHOW nothing", "TABLES or USERS"),
+        ("SHOW nothing", "TABLES, USERS or HISTORY"),
     ] {
         let message = error(&mut db, sql);
         assert!(message.contains(wanted), "{sql}: {message}");

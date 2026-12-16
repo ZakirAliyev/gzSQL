@@ -3,6 +3,7 @@
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use gzsql::ast::Statement;
 use gzsql::disk::Disk;
 use gzsql::engine::{Database, Output};
 use gzsql::error::Error;
@@ -164,6 +165,35 @@ fn steps() -> Vec<Vec<String>> {
     ]
 }
 
+/// Keeps history for a microsecond, which SQL cannot say.
+const MOMENT: &str = "for a moment";
+
+/// Old versions are checked by `dump` too.
+fn steps_with_history() -> Vec<Vec<String>> {
+    let text = "x".repeat(1500);
+    let row = |n: i32| format!("INSERT INTO t VALUES ({n}, '{text}'), ({n}, 'y')");
+    let mut steps = Vec::new();
+    for sql in [
+        "CREATE TABLE t (a INT, s TEXT)",
+        &row(1),
+        "KEEP HISTORY FOREVER",
+        &row(2),
+        "CREATE INDEX i ON t (a)",
+        "DELETE FROM t WHERE a = 1",
+        &row(3),
+        // From here on each step drops what is older.
+        MOMENT,
+        "DROP TABLE t",
+        "CREATE TABLE t (a INT, s TEXT)",
+        &row(4),
+        "KEEP NO HISTORY",
+        &row(5),
+    ] {
+        steps.push(vec![sql.to_string()]);
+    }
+    steps
+}
+
 /// Apart from the others, because it takes time to make a password.
 fn steps_with_users() -> Vec<Vec<String>> {
     let step = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -187,7 +217,11 @@ fn steps_with_users() -> Vec<Vec<String>> {
 
 fn run(db: &mut Database, step: &[String]) -> Result<(), Error> {
     for sql in step {
-        match db.execute(sql) {
+        let result = match sql.as_str() {
+            MOMENT => db.run(Statement::KeepHistory(1)),
+            sql => db.execute(sql),
+        };
+        match result {
             Err(Error::Query(m)) if m == "division by zero" => {}
             Err(Error::NotUnique(_)) => {}
             result => drop(result?),
@@ -235,6 +269,7 @@ fn states(steps: &[Vec<String>]) -> Vec<Vec<String>> {
 fn a_power_cut_at_any_moment_keeps_every_confirmed_step() {
     cut_power(&steps(), 12);
     cut_power(&steps_with_users(), 3);
+    cut_power(&steps_with_history(), 8);
 }
 
 fn cut_power(steps: &[Vec<String>], attempts: usize) {
@@ -319,6 +354,7 @@ fn cut_power(steps: &[Vec<String>], attempts: usize) {
 fn a_failed_write_leaves_the_database_consistent() {
     fail_writes(&steps());
     fail_writes(&steps_with_users());
+    fail_writes(&steps_with_history());
 }
 
 fn fail_writes(steps: &[Vec<String>]) {
