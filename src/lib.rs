@@ -14,6 +14,8 @@
 //! `engine::Snapshot` is a saved version of the database that other threads can read
 //! while it changes. `server` gives one to every query.
 //!
+//! `compact` writes all data anew without gaps, for BACKUP and VACUUM.
+//!
 //! `server` hears two protocols on one port: `connection` speaks that of PostgreSQL
 //! and `native` our own, whose messages are in `wire`; `client` is the other side of
 //! it. Who may log in is checked by `login` (with `sha256`), and what they may do by
@@ -27,6 +29,7 @@ pub mod catalog;
 pub mod changes;
 pub mod client;
 pub mod codec;
+pub(crate) mod compact;
 pub mod connection;
 pub mod datetime;
 pub mod decimal;

@@ -5,10 +5,12 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::ops::ControlFlow;
 use std::process::ExitCode;
 
+use gzsql::ast::Statement;
 use gzsql::client::{Client, Done};
 use gzsql::engine::{Collected, Database, Output, Receiver};
 use gzsql::error::{Error, Result};
 use gzsql::lexer::split_statements;
+use gzsql::pager::PAGE_SIZE;
 use gzsql::parser::parse;
 use gzsql::server;
 use gzsql::value::{DataType, Value};
@@ -69,6 +71,9 @@ End every SQL statement with ';'. It may span several lines.
   REVOKE ALL ON orders FROM aysel;   rights: SELECT, INSERT, UPDATE, DELETE, ALL
   DROP USER aysel;
 
+  BACKUP TO 'copy.gzsql';   write a copy to a new file; others can go on working
+  VACUUM;                   make the file as small as possible
+
   .tables   list the tables with their columns and indexes, and the views
   .users    list the users and their rights
   .help     show this text
@@ -83,8 +88,15 @@ usage: gzsql [database file]                open it here (default: gzsql.db)
                                             connect to it (default: 5433)
        gzsql connect [[user@]host[:port]]   connect to a server (default: your
                                             name at 127.0.0.1:5433)
+       gzsql check <database file>          look for damage
+       gzsql restore <backup> <new file>    check a backup and make a database
+                                            of it
 
+A backup is made with the statement BACKUP TO 'new file', also on a server.
 `connect` asks for the password, or takes it from GZSQL_PASSWORD.";
+
+/// Without all that they need, these are mistakes and not names of files.
+const COMMANDS: [&str; 3] = ["serve", "check", "restore"];
 
 fn main() -> ExitCode {
     let builder = std::thread::Builder::new().stack_size(server::STACK_SIZE);
@@ -109,8 +121,10 @@ fn start() -> ExitCode {
         ["serve", path, text] if let Some(port) = port(text) => (path, serve(path, port)),
         ["connect"] => ("connect", connect("")),
         ["connect", target] => (target, connect(target)),
+        ["check", path] => (path, check(path)),
+        ["restore", backup, path] => (backup, restore(backup, path)),
         [] => ("gzsql.db", open("gzsql.db")),
-        [path] if path != "serve" && !path.starts_with('-') => (path, open(path)),
+        [path] if !COMMANDS.contains(&path) && !path.starts_with('-') => (path, open(path)),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -140,6 +154,26 @@ fn serve(path: &str, port: u16) -> Result<bool> {
     }
     println!("Press Ctrl-C to stop. Saved data is safe at any moment.");
     server::serve(db, listener)?;
+    Ok(true)
+}
+
+fn check(path: &str) -> Result<bool> {
+    let mut db = Database::open_read_only(path)?;
+    let (pages, free) = db.check()?;
+    let size = |pages: u32| f64::from(pages) * PAGE_SIZE as f64 / f64::from(1 << 20);
+    println!(
+        "{path}: no damage found. {:.1} MB, of which {:.1} MB are free.",
+        size(pages),
+        size(free)
+    );
+    Ok(true)
+}
+
+fn restore(backup: &str, path: &str) -> Result<bool> {
+    let mut db = Database::open_read_only(backup)?;
+    db.check()?;
+    db.run(Statement::Backup(path.into()))?;
+    println!("{path}: restored from {backup}.");
     Ok(true)
 }
 
@@ -184,6 +218,7 @@ fn bad_port(port: &str) -> Error {
 /// Asks at the terminal, even if the statements come from a file.
 #[cfg(unix)]
 fn ask_password(user: &str) -> io::Result<String> {
+    use std::io::Read;
     use std::process::Command;
     let terminal = std::fs::File::options()
         .read(true)
@@ -203,37 +238,95 @@ fn ask_password(user: &str) -> io::Result<String> {
     write!(&terminal, "Password for {user}: ")?;
     // Ctrl-C arrives as a byte, or it would leave the terminal as it is now.
     stty(&["-echo", "-icanon", "-isig", "min", "1", "time", "0"])?;
-    let password = read_hidden(io::BufReader::new(&terminal));
+    let bytes = io::BufReader::new(&terminal).bytes();
+    let password = read_hidden(bytes, |byte| byte & 0xc0 == 0x80);
     stty(&[&usual])?;
     writeln!(&terminal)?;
     let Some(password) = password? else {
         std::process::exit(130);
     };
-    Ok(password)
+    String::from_utf8(password).map_err(|_| io::Error::other("the password is not in UTF-8"))
 }
 
-/// Reads a line, key by key. `None` means Ctrl-C.
-#[cfg(unix)]
-fn read_hidden(input: impl BufRead) -> io::Result<Option<String>> {
+/// Reads a line, key by key, in UTF-8 or UTF-16. `is_rest` tells whether
+/// something belongs to the character before it. `None` means Ctrl-C.
+#[cfg(any(unix, windows))]
+fn read_hidden<T: Copy + Into<u32>>(
+    keys: impl Iterator<Item = io::Result<T>>,
+    is_rest: fn(u32) -> bool,
+) -> io::Result<Option<Vec<T>>> {
     let mut line = Vec::new();
-    for byte in input.bytes() {
-        match byte? {
-            b'\r' | b'\n' | 4 => break, // Enter or Ctrl-D
+    for key in keys {
+        let key = key?;
+        match key.into() {
+            10 | 13 | 4 => break, // Enter or Ctrl-D
             3 => return Ok(None),
             21 => line.clear(), // Ctrl-U
-            8 | 127 => {
-                // Backspace takes a whole character, which may be several bytes.
-                while line.pop().is_some_and(|byte| byte & 0xc0 == 0x80) {}
-            }
-            byte => line.push(byte),
+            // Backspace takes a whole character.
+            8 | 127 => while line.pop().is_some_and(|part: T| is_rest(part.into())) {},
+            _ => line.push(key),
         }
     }
-    let line = String::from_utf8(line);
-    line.map(Some)
-        .map_err(|_| io::Error::other("the password is not in UTF-8"))
+    Ok(Some(line))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn ask_password(user: &str) -> io::Result<String> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    // The standard library cannot hide what is typed, but the system's library,
+    // which it uses itself, can.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleMode(console: *mut c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(console: *mut c_void, mode: u32) -> i32;
+        fn ReadConsoleW(
+            console: *mut c_void,
+            buffer: *mut u16,
+            length: u32,
+            read: *mut u32,
+            control: *mut c_void,
+        ) -> i32;
+    }
+    // Ctrl-C arrives as a key, or it would leave the console as it is now.
+    const CTRL_C_LINES_AND_ECHO: u32 = 1 | 2 | 4;
+
+    let open = |name: &str| {
+        let file = std::fs::File::options().read(true).write(true).open(name);
+        file.map_err(|_| io::Error::other("no console to ask for the password; set GZSQL_PASSWORD"))
+    };
+    let (input, mut output) = (open("CONIN$")?, open("CONOUT$")?);
+    let console = input.as_raw_handle();
+    let check = |result: i32| match result {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    };
+    let mut usual = 0;
+    // SAFETY: this and the calls below are declared as in the system's
+    // documentation. The handle is open as long as `input`, and the pointers
+    // are to variables that live longer than the call.
+    check(unsafe { GetConsoleMode(console, &mut usual) })?;
+    write!(output, "Password for {user}: ")?;
+    check(unsafe { SetConsoleMode(console, usual & !CTRL_C_LINES_AND_ECHO) })?;
+    let keys = std::iter::from_fn(|| {
+        let (mut key, mut read) = (0_u16, 0);
+        let nothing = std::ptr::null_mut();
+        let result = check(unsafe { ReadConsoleW(console, &mut key, 1, &mut read, nothing) });
+        match result {
+            Ok(()) if read == 0 => None,
+            result => Some(result.map(|()| key)),
+        }
+    });
+    let password = read_hidden(keys, |part| (0xdc00..0xe000).contains(&part));
+    check(unsafe { SetConsoleMode(console, usual) })?;
+    writeln!(output)?;
+    let Some(password) = password? else {
+        std::process::exit(130);
+    };
+    String::from_utf16(&password).map_err(|_| io::Error::other("the password is not in UTF-16"))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn ask_password(_: &str) -> io::Result<String> {
     Err(io::Error::other("set GZSQL_PASSWORD to the password"))
 }
@@ -414,7 +507,29 @@ mod interrupt {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn listen(is_on: bool) {
+        type Handler = extern "system" fn(u32) -> i32;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(handler: Handler, add: i32) -> i32;
+        }
+        /// Says whether nothing more is to be done.
+        extern "system" fn note(event: u32) -> i32 {
+            const CTRL_C: u32 = 0;
+            if event == CTRL_C {
+                PRESSED.store(true, Ordering::Relaxed);
+            }
+            i32::from(event == CTRL_C)
+        }
+        // SAFETY: this is how the system declares the function, and the handler
+        // only sets a flag.
+        unsafe {
+            SetConsoleCtrlHandler(note, i32::from(is_on));
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn listen(_: bool) {}
 }
 
@@ -445,6 +560,8 @@ fn run_statement(out: &mut impl Write, place: &mut Place, sql: &str) -> Result<b
         "ALTER USER" => "User changed.",
         "GRANT" => "Rights given.",
         "REVOKE" => "Rights taken.",
+        "BACKUP" => "Backup written.",
+        "VACUUM" => "Free space given back.",
         "BEGIN" => "Transaction started.",
         "COMMIT" => "Transaction saved.",
         "ROLLBACK" => "Transaction undone.",

@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::cache::Cache;
 use crate::disk::Disk;
@@ -139,6 +140,12 @@ struct Unsaved {
 
 pub struct Pager {
     store: Arc<Store>,
+    /// New pages do not go before this one. See `start_moving`.
+    floor: PageId,
+    /// Where the open commit cuts the file. All pages from here to the old end
+    /// were free.
+    cut: Option<PageId>,
+
     /// Set if it only reads this version.
     version: Option<Arc<Version>>,
     /// The last committed state.
@@ -196,6 +203,8 @@ impl Pager {
     fn new(store: Arc<Store>, recent: usize, max_unsaved: usize) -> Pager {
         Pager {
             store,
+            floor: NONE,
+            cut: None,
             version: None,
             header: EMPTY,
             page_count: EMPTY.page_count,
@@ -347,7 +356,7 @@ impl Pager {
         if self.free.is_empty() {
             self.reclaim();
         }
-        let id = match self.free.pop() {
+        let id = match self.free.pop_if(|id| *id >= self.floor) {
             Some(id) => id,
             None => {
                 let id = self.page_count;
@@ -476,6 +485,8 @@ impl Pager {
         self.reclaim();
         self.fresh.clear();
         self.earlier.clear();
+        self.floor = NONE;
+        self.cut = None;
         Ok(())
     }
 
@@ -486,9 +497,104 @@ impl Pager {
         self.released.clear();
         self.free.extend(self.fresh.drain());
         self.free.extend(self.earlier.drain());
-        self.free.retain(|id| *id < self.header.page_count);
+        let end = self.cut.take().unwrap_or(self.header.page_count);
+        self.free.retain(|id| *id < end);
+        self.free.extend(end..self.header.page_count);
+        self.floor = NONE;
         self.unsaved.clear();
         self.queue.clear();
+    }
+
+    // ---- making the file smaller ----
+
+    /// How many pages hold data, or are in use by older versions.
+    fn used_pages(&self) -> u32 {
+        self.page_count - FIRST_PAGE - self.free.len() as u32 // all are in the file
+    }
+
+    /// Until the next commit, new pages go to the lowest free places. With
+    /// `leave_front` these begin only behind the room that all data needs, so
+    /// that this room is free afterwards.
+    pub fn start_moving(&mut self, leave_front: bool) {
+        self.reclaim();
+        if leave_front {
+            let used = self.used_pages();
+            self.floor = FIRST_PAGE + used + used / 100 + 8;
+            self.free.extend(self.page_count..self.floor);
+            self.page_count = self.page_count.max(self.floor);
+        }
+        self.free.sort_unstable_by(|a, b| b.cmp(a)); // taken from the back
+        // The free places before the floor must not hide those behind it.
+        let behind = self.free.partition_point(|id| *id >= self.floor);
+        self.free.rotate_left(behind);
+    }
+
+    /// Gives the free pages at the end of the file back to the system. Nothing
+    /// may have changed since the last commit.
+    pub fn cut_end(&mut self) -> Result<()> {
+        self.start_moving(false);
+        let last = self.page_count - 1;
+        let ids = self.free.iter().zip(0..);
+        let count = ids.take_while(|(id, i)| **id == last - i).count();
+        self.free.drain(..count);
+        self.page_count -= count as u32;
+        self.cut = Some(self.page_count);
+        self.commit(self.header.catalog_root)?;
+        // No header and no version knows the pages behind the end any more.
+        let end = offset(self.page_count);
+        if self.store.disk.len()? > end {
+            self.store.disk.set_len(end)?;
+            self.store.disk.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Waits until nobody reads a version older than the last commit.
+    pub fn wait_for_readers(&self, limit: Duration) -> Result<()> {
+        let until = Instant::now() + limit;
+        loop {
+            let oldest = self.store.versions().keys().next().copied();
+            if oldest.is_none_or(|oldest| oldest >= self.header.commit) {
+                return Ok(());
+            }
+            self.check_cancelled()?;
+            if Instant::now() >= until {
+                return Err(Error::Query(
+                    "a query that began earlier still needs the old pages; try again when it is done"
+                        .into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Everything written so far will survive a power cut.
+    pub fn sync(&self) -> Result<()> {
+        Ok(self.store.disk.sync()?)
+    }
+
+    /// Checks that each page of the file is either free or among `used`, and
+    /// not both. Gives the number of all pages and of the free ones.
+    pub fn check_pages(&self, used: &[PageId]) -> Result<(u32, u32)> {
+        let mut seen = vec![false; self.page_count as usize];
+        let kept = self.kept.iter().flat_map(|(_, ids)| ids);
+        let free = self.free.iter().chain(&self.freed).chain(&self.released);
+        let free: Vec<PageId> = free.chain(kept).copied().collect();
+        let headers = 0..FIRST_PAGE;
+        let others = used.iter().chain(&free).chain(&self.free_list_pages);
+        for id in others.copied().chain(headers) {
+            match seen.get_mut(id as usize) {
+                None => return Err(Error::Corrupt(format!("page {id} does not exist"))),
+                Some(true) => {
+                    return Err(Error::Corrupt(format!("page {id} is used for two things")));
+                }
+                Some(seen) => *seen = true,
+            }
+        }
+        if let Some(id) = seen.iter().position(|seen| !seen) {
+            return Err(Error::Corrupt(format!("page {id} is lost")));
+        }
+        Ok((self.page_count, free.len() as u32))
     }
 
     fn write_unsaved(&mut self) -> Result<()> {
@@ -568,7 +674,10 @@ impl Pager {
 
         let header = match newest {
             Some(header) => header,
-            None if is_unfinished_new_file(&start, len) => EMPTY,
+            None if is_unfinished_new_file(&start, len) && !disk.is_read_only() => EMPTY,
+            None if is_unfinished_new_file(&start, len) => {
+                return Err(Error::Corrupt("the file is empty".into()));
+            }
             None if start.starts_with(MAGIC) => {
                 return Err(Error::Corrupt("both copies of the header are bad".into()));
             }
@@ -582,7 +691,7 @@ impl Pager {
         // `commit` relies on copy 1 being good before it overwrites copy 0.
         // Fix one copy at a time, so that a crash here cannot lose both.
         for (i, copy) in copies.iter().enumerate() {
-            if *copy != Some(header) {
+            if *copy != Some(header) && !disk.is_read_only() {
                 disk.write_at(offset(i as PageId), &encode_header(&header))?;
                 disk.sync()?;
             }

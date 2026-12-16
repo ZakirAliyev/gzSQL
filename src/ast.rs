@@ -168,6 +168,10 @@ pub enum Statement {
     /// Shows how the query would run.
     Explain(Query),
     Show(Show),
+    /// Writes a copy of the last saved state to a new file.
+    Backup(String),
+    /// Makes the file as small as possible.
+    Vacuum,
     /// Forgets a prepared statement, or all. Only the PostgreSQL protocol has
     /// such.
     Deallocate(Option<String>),

@@ -13,6 +13,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::net::TcpListener;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -142,6 +143,12 @@ impl Shared {
         Some(secret)
     }
 
+    /// Lets the next queries see what was saved.
+    fn show(&self, db: &Database) {
+        let snapshot = Arc::new(db.snapshot());
+        *lock(&self.snapshot) = snapshot;
+    }
+
     fn set_query(&self, id: ConnectionId, cancel: Option<Arc<AtomicBool>>) {
         if let Some(client) = lock(&self.clients).get_mut(&id) {
             client.query = cancel;
@@ -216,8 +223,23 @@ impl Link {
         }
     }
 
-    /// Runs a statement on the database thread.
-    pub fn execute(&self, statement: Statement) -> Result<Finished> {
+    /// Runs a statement on the database thread. Only BACKUP runs on the thread
+    /// that calls it, so that nobody has to wait for it.
+    pub fn execute(&self, in_transaction: bool, statement: Statement) -> Result<Finished> {
+        if let Statement::Backup(path) = &statement
+            && !in_transaction
+        {
+            let snapshot = self.snapshot();
+            let result = self.cancellable(|cancel| {
+                snapshot.back_up(&self.role, Path::new(path), cancel)?;
+                Ok(Output::BackedUp)
+            });
+            return Ok(Finished {
+                result,
+                columns: None,
+                in_transaction,
+            });
+        }
         let (reply, answer) = channel();
         self.send(Work::Run(self.role.clone(), statement, reply))?;
         answer.recv().map_err(|_| stopped())
@@ -236,10 +258,15 @@ impl Link {
         statement: &Statement,
         receiver: &mut dyn RowReceiver,
     ) -> Result<()> {
+        self.cancellable(|cancel| snapshot.query(&self.role, statement, cancel, receiver))
+    }
+
+    /// Runs `work`, which the client can stop by setting the flag.
+    fn cancellable<T>(&self, work: impl FnOnce(Arc<AtomicBool>) -> Result<T>) -> Result<T> {
         // A new flag each time, so that a late cancel cannot hit the next one.
         let cancel = Arc::new(AtomicBool::new(false));
         self.shared.set_query(self.id, Some(cancel.clone()));
-        let result = snapshot.query(&self.role, statement, cancel, receiver);
+        let result = work(cancel);
         self.shared.set_query(self.id, None);
         result
     }
@@ -453,8 +480,7 @@ impl Worker {
         }
         if self.db.commit_number() != self.shown {
             self.shown = self.db.commit_number();
-            let snapshot = Arc::new(self.db.snapshot());
-            *lock(&self.shared.snapshot) = snapshot;
+            self.shared.show(&self.db);
         }
         let (columns, result) = match result {
             Ok((columns, output)) => (columns, Ok(output)),
@@ -486,6 +512,10 @@ impl Worker {
             } => {
                 let columns = self.db.describe(&statement, &[])?.columns;
                 Ok((columns, self.db.run(statement)?))
+            }
+            Statement::Vacuum => {
+                let shared = &self.shared;
+                Ok((None, self.db.vacuum(&mut |db| shared.show(db))?))
             }
             _ => Ok((None, self.db.run(statement)?)),
         }

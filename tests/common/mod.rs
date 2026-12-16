@@ -39,6 +39,10 @@ impl Disk for MemoryDisk {
     fn sync(&self) -> io::Result<()> {
         Ok(())
     }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.0.lock().unwrap().truncate(len as usize);
+        Ok(())
+    }
 }
 
 pub fn database(statements: &[&str]) -> Database {

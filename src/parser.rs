@@ -160,6 +160,16 @@ impl<'a> Parser<'a> {
             let is_all = self.eat_word("all");
             let name = if is_all { None } else { Some(self.name()?) };
             Ok(Statement::Deallocate(name))
+        } else if self.eat_word("backup") {
+            self.expect_word("to")?;
+            let Some(Token::String(path)) = self.peek() else {
+                return Err(self.unexpected("the name of a new file in quotes"));
+            };
+            let path = path.clone();
+            self.pos += 1;
+            Ok(Statement::Backup(path))
+        } else if self.eat_word("vacuum") {
+            Ok(Statement::Vacuum)
         } else if self.eat_word("insert") {
             self.insert()
         } else if self.peek_word(0, "select")

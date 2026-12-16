@@ -16,13 +16,23 @@ pub trait Disk: Send + Sync {
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()>;
     /// Returns once everything written so far would survive a power cut.
     fn sync(&self) -> io::Result<()>;
+    /// Cuts off the end of the file.
+    fn set_len(&self, len: u64) -> io::Result<()>;
+
+    /// Whether writing is impossible, so that not even damage can be repaired.
+    fn is_read_only(&self) -> bool {
+        false
+    }
 
     fn is_empty(&self) -> io::Result<bool> {
         Ok(self.len()? == 0)
     }
 }
 
-pub struct FileDisk(File);
+pub struct FileDisk {
+    file: File,
+    is_read_only: bool,
+}
 
 impl FileDisk {
     /// Opens or creates the file and locks it against other processes.
@@ -33,9 +43,31 @@ impl FileDisk {
         // for its owner.
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(FileDisk(file)),
+        FileDisk::lock(options.open(path)?, false)
+    }
+
+    /// Creates the file, and fails if there is one already.
+    pub fn create(path: &Path) -> Result<FileDisk> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        FileDisk::lock(options.open(path)?, false)
+    }
+
+    /// Opens a file that must exist, and leaves it as it is.
+    pub fn open_read_only(path: &Path) -> Result<FileDisk> {
+        FileDisk::lock(File::open(path)?, true)
+    }
+
+    fn lock(file: File, is_read_only: bool) -> Result<FileDisk> {
+        let locked = if is_read_only {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match locked {
+            Ok(()) => Ok(FileDisk { file, is_read_only }),
             Err(TryLockError::WouldBlock) => Err(Error::Query(
                 "the database is open in another process".into(),
             )),
@@ -46,19 +78,27 @@ impl FileDisk {
 
 impl Disk for FileDisk {
     fn len(&self) -> io::Result<u64> {
-        Ok(self.0.metadata()?.len())
+        Ok(self.file.metadata()?.len())
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        read_at(&self.0, offset, buf)
+        read_at(&self.file, offset, buf)
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        write_at(&self.0, offset, data)
+        write_at(&self.file, offset, data)
     }
 
     fn sync(&self) -> io::Result<()> {
-        self.0.sync_all()
+        self.file.sync_all()
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.is_read_only
     }
 }
 

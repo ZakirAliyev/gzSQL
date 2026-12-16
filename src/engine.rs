@@ -16,6 +16,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use crate::ast::{
     Column, ColumnDef, Default, DefaultDef, Expr, IndexKind, KeyDef, NewRows, OnDelete, Reference,
@@ -31,6 +32,7 @@ use crate::codec::{
     MAX_INDEX_COLUMNS, Stored, decode_id, decode_row, decode_stored, decode_used, encode_row,
     encode_table, encode_user, encode_view, entry_key, is_cut, split_entry, text_limit,
 };
+use crate::compact;
 use crate::describe::{self, Description};
 use crate::disk::{Disk, FileDisk};
 use crate::error::{Error, Result};
@@ -47,6 +49,9 @@ use crate::value::{DataType, Value};
 
 /// 64 MB of pages.
 const CACHE_PAGES: usize = 16_384;
+
+/// How long VACUUM waits for queries that read an older version.
+const MAX_READER_WAIT: Duration = Duration::from_secs(10);
 
 /// Changes a row and, for a SERIAL column, the table's last number.
 type ChangeRow<'a> = dyn FnMut(&mut Table, &mut Vec<Value>) -> Result<()> + 'a;
@@ -68,6 +73,8 @@ pub enum Output {
     Granted,
     Revoked,
     Deallocated,
+    BackedUp,
+    Vacuumed,
     /// IF EXISTS or IF NOT EXISTS left nothing to do. Holds what would have
     /// been done, such as "DROP TABLE".
     Skipped(&'static str),
@@ -101,6 +108,8 @@ impl Output {
             Output::Granted => ("GRANT", None),
             Output::Revoked => ("REVOKE", None),
             Output::Deallocated => ("DEALLOCATE", None),
+            Output::BackedUp => ("BACKUP", None),
+            Output::Vacuumed => ("VACUUM", None),
             Output::Skipped(_) => ("SKIPPED", None),
             Output::Inserted(n) => ("INSERT", Some(*n)),
             Output::Updated(n) => ("UPDATE", Some(*n)),
@@ -185,6 +194,13 @@ impl Snapshot {
         let access = self.catalog.access(role)?;
         run_query(&mut pager, &self.catalog, access, statement, receiver)
     }
+
+    /// Writes a copy to a new file, with only what is needed. Setting
+    /// `cancelled` stops it.
+    pub fn back_up(&self, role: &Role, path: &Path, cancelled: Arc<AtomicBool>) -> Result<()> {
+        self.catalog.access(role)?.check_superuser()?;
+        compact::back_up(&mut self.version.reader(cancelled), &self.catalog, path)
+    }
 }
 
 fn run_query(
@@ -224,6 +240,13 @@ fn run_query(
 impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Database> {
         Database::with_disk(Box::new(FileDisk::open(path.as_ref())?), CACHE_PAGES)
+    }
+
+    /// Opens a file that must exist, for queries only. Others may do the same
+    /// at the same time.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Database> {
+        let disk = FileDisk::open_read_only(path.as_ref())?;
+        Database::with_disk(Box::new(disk), CACHE_PAGES)
     }
 
     pub fn with_disk(disk: Box<dyn Disk>, cache_pages: usize) -> Result<Database> {
@@ -397,6 +420,14 @@ impl Database {
                 on,
                 users,
             } => self.grant(takes, Rights::of(&rights), &on, &users),
+            Statement::Backup(path) => {
+                self.check_no_transaction("BACKUP")?;
+                let cancelled = self.pager.cancel_flag();
+                let snapshot = self.snapshot();
+                snapshot.back_up(&self.role, Path::new(&path), cancelled)?;
+                Ok(Output::BackedUp)
+            }
+            Statement::Vacuum => self.vacuum(&mut |_| {}),
             Statement::Deallocate(_) => Err(Error::Query(
                 "only connections of PostgreSQL clients have prepared statements".into(),
             )),
@@ -1161,9 +1192,43 @@ impl Database {
         Ok(filter.into_parts())
     }
 
-    /// Checks that every page can be read and that the indexes agree with
-    /// their tables.
-    pub fn check(&mut self) -> Result<()> {
+    /// Makes the file as small as possible. This saves several times, always
+    /// the same data in other places, and calls `saved` after each: snapshots
+    /// made before hinder the next step and should be replaced then.
+    pub fn vacuum(&mut self, saved: &mut dyn FnMut(&Database)) -> Result<Output> {
+        self.access()?.check_superuser()?;
+        self.check_no_transaction("VACUUM")?;
+        // First out of the way, then to the front.
+        for leave_front in [true, false] {
+            self.pager.wait_for_readers(MAX_READER_WAIT)?;
+            self.pager.start_moving(leave_front);
+            let mut catalog = Catalog::clone(&self.catalog);
+            let root = compact::rebuild(&mut self.pager, &mut catalog, self.catalog_root);
+            let root = root.and_then(|root| self.pager.commit(root).map(|()| root));
+            self.catalog_root = root.inspect_err(|_| self.pager.rollback())?;
+            self.catalog = Arc::new(catalog);
+            saved(self);
+        }
+        self.pager.wait_for_readers(MAX_READER_WAIT)?;
+        let cut = self.pager.cut_end();
+        cut.inspect_err(|_| self.pager.rollback())?;
+        saved(self);
+        Ok(Output::Vacuumed)
+    }
+
+    fn check_no_transaction(&self, what: &str) -> Result<()> {
+        if self.in_transaction() {
+            return Err(Error::Query(format!(
+                "{what} cannot run inside a transaction"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks that every page can be read and has one use, and that the
+    /// indexes agree with their tables. Gives the number of pages in the file
+    /// and how many of them are free.
+    pub fn check(&mut self) -> Result<(u32, u32)> {
         for user in self.catalog.users.values() {
             if user
                 .rights
@@ -1174,6 +1239,19 @@ impl Database {
             }
         }
         let pager = &mut self.pager;
+        let mut used = Vec::new();
+        let tables = self.catalog.tables.values();
+        let roots = tables.flat_map(|table| {
+            let indexes = table.indexes.iter().map(|index| index.root);
+            indexes.chain([table.root])
+        });
+        for root in roots.chain([self.catalog_root]) {
+            btree::visit_pages(pager, root, &mut |id| {
+                used.push(id);
+                Ok(())
+            })?;
+        }
+        let pages = pager.check_pages(&used)?;
         for table in self.catalog.tables.values() {
             check_references(pager, &self.catalog, table)?;
             let mut rows = 0_u64;
@@ -1221,7 +1299,7 @@ impl Database {
                 }
             }
         }
-        Ok(())
+        Ok(pages)
     }
 
     // ---- transactions ----

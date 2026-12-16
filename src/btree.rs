@@ -343,6 +343,95 @@ fn merge_child(
     Ok(None)
 }
 
+/// Makes a tree from entries that come in the order of their keys. Its nodes are
+/// as full as possible, and neighbours are written one after the other.
+#[derive(Default)]
+pub struct Builder {
+    /// The node of each level that is still being filled, leaves first.
+    levels: Vec<Unfinished>,
+}
+
+#[derive(Default)]
+struct Unfinished {
+    cells: Vec<Vec<u8>>,
+    /// What `node_size` says about them.
+    size: usize,
+}
+
+impl Builder {
+    pub fn add(&mut self, pager: &mut Pager, key: &[u8], value: &[u8]) -> Result<()> {
+        let cell = leaf_cell(pager, key, value)?;
+        self.push(pager, 0, cell)
+    }
+
+    fn push(&mut self, pager: &mut Pager, level: usize, cell: Vec<u8>) -> Result<()> {
+        if level == self.levels.len() {
+            self.levels.push(Unfinished::default());
+        }
+        let needed = cell.len() + 2;
+        if self.levels[level].size + needed > PAGE_SIZE {
+            let above = self.write(pager, level)?;
+            self.push(pager, level + 1, above)?;
+        }
+        let node = &mut self.levels[level];
+        if node.cells.is_empty() {
+            node.size = node_size(&[]);
+        }
+        node.size += needed;
+        node.cells.push(cell);
+        Ok(())
+    }
+
+    /// Writes the node of a level, and gives the cell that refers to it.
+    fn write(&mut self, pager: &mut Pager, level: usize) -> Result<Vec<u8>> {
+        let node = std::mem::take(&mut self.levels[level]);
+        let kind = if level == 0 { KIND_LEAF } else { KIND_INNER };
+        let cells: Vec<&[u8]> = node.cells.iter().map(Vec::as_slice).collect();
+        let id = pager.add(build_node(kind, &cells))?;
+        Ok(inner_cell(cell_key(cells[0]), id))
+    }
+
+    /// Gives the root.
+    pub fn finish(mut self, pager: &mut Pager) -> Result<PageId> {
+        let mut level = 0;
+        while level < self.levels.len() {
+            // No level is empty: each got a cell right after its last node.
+            let above = self.write(pager, level)?;
+            level += 1;
+            if level == self.levels.len() {
+                return Ok(get_u32(&above, above.len() - 4));
+            }
+            self.push(pager, level, above)?;
+        }
+        Ok(NONE)
+    }
+}
+
+/// Calls `visit` with every page of a tree.
+pub fn visit_pages(
+    pager: &mut Pager,
+    id: PageId,
+    visit: &mut dyn FnMut(PageId) -> Result<()>,
+) -> Result<()> {
+    if id == NONE {
+        return Ok(());
+    }
+    visit(id)?;
+    let node = Node::read(pager, id)?;
+    for i in 0..node.count() {
+        if !node.is_leaf() {
+            visit_pages(pager, node.child(i), visit)?;
+            continue;
+        }
+        let mut next = overflow_of(&node, i);
+        while next != NONE {
+            visit(next)?;
+            next = read_overflow(pager, next)?.1;
+        }
+    }
+    Ok(())
+}
+
 fn node_size(cells: &[&[u8]]) -> usize {
     let content: usize = cells.iter().map(|c| c.len()).sum();
     POSITIONS_AT + 2 * (cells.len() + 1) + content
@@ -429,12 +518,17 @@ fn read_value<'a>(pager: &mut Pager, node: &'a Node, i: usize) -> Result<Cow<'a,
     Ok(Cow::Owned(value))
 }
 
-fn release_overflow(pager: &mut Pager, node: &Node, i: usize) -> Result<()> {
+/// The first overflow page of a value, or `NONE` if it is in the leaf.
+fn overflow_of(node: &Node, i: usize) -> PageId {
     let rest = node.rest(i);
     if is_inline(node.key(i).len(), get_u32(rest, 0) as usize) {
-        return Ok(());
+        return NONE;
     }
-    let mut next = get_u32(rest, 4);
+    get_u32(rest, 4)
+}
+
+fn release_overflow(pager: &mut Pager, node: &Node, i: usize) -> Result<()> {
+    let mut next = overflow_of(node, i);
     while next != NONE {
         let (_, after) = read_overflow(pager, next)?;
         pager.release(next);
@@ -638,6 +732,10 @@ mod tests {
             Ok(())
         }
         fn sync(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.0.lock().unwrap().truncate(len as usize);
             Ok(())
         }
     }

@@ -158,7 +158,7 @@ fn run_statement(
         sender.flush()?;
         return Ok(Ok(("SELECT", Some(sender.count))));
     }
-    let finished = match link.execute(statement) {
+    let finished = match link.execute(*in_transaction, statement) {
         Ok(finished) => finished,
         Err(error) => return Ok(Err(error)),
     };

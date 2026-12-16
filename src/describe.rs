@@ -124,6 +124,8 @@ pub fn describe(
         | Statement::DropUser { .. }
         | Statement::Grant { .. }
         | Statement::Deallocate(_)
+        | Statement::Backup(_)
+        | Statement::Vacuum
         | Statement::Begin
         | Statement::Commit
         | Statement::Rollback => None,

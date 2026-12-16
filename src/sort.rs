@@ -4,7 +4,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::rc::Rc;
 use std::sync::atomic::{self, AtomicU64};
@@ -241,7 +241,7 @@ fn temporary_file() -> io::Result<File> {
             Ok(file) => {
                 // The content stays until the file is closed.
                 #[cfg(unix)]
-                fs::remove_file(&path)?;
+                std::fs::remove_file(&path)?;
                 return Ok(file);
             }
             // Left over from a program with the same number.
@@ -359,6 +359,9 @@ mod tests {
             Ok(())
         }
         fn sync(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn set_len(&self, _: u64) -> io::Result<()> {
             Ok(())
         }
     }

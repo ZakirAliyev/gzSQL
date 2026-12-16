@@ -10,6 +10,7 @@ use gzsql::error::Error;
 #[derive(Clone)]
 enum Op {
     Write(usize, Vec<u8>),
+    Cut(usize),
     Sync,
 }
 
@@ -71,6 +72,13 @@ impl Disk for SimDisk {
         let mut state = self.state();
         state.step()?;
         state.history.push(Op::Sync);
+        Ok(())
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        let mut state = self.state();
+        state.step()?;
+        state.bytes.truncate(len as usize);
+        state.history.push(Op::Cut(len as usize));
         Ok(())
     }
 }
@@ -148,6 +156,11 @@ fn steps() -> Vec<Vec<String>> {
         // One statement that changes two tables.
         step(&["DELETE FROM parent WHERE id < 3"]),
         step(&["DROP VIEW v"]),
+        step(&[&insert(8, 3000)]),
+        step(&["DELETE FROM t WHERE n = 7"]),
+        // Saves several times, but changes nothing that can be seen.
+        step(&["VACUUM"]),
+        step(&[&insert(9, 200)]),
     ]
 }
 
@@ -256,7 +269,16 @@ fn cut_power(steps: &[Vec<String>], attempts: usize) {
         for attempt in 0..attempts {
             let mut bytes = Vec::new();
             for (i, op) in history[..cut].iter().enumerate() {
-                let Op::Write(at, data) = op else { continue };
+                let (at, data) = match op {
+                    Op::Write(at, data) => (at, data),
+                    Op::Cut(len) => {
+                        if i < synced || attempt == 0 || random(2) == 0 {
+                            bytes.truncate(*len);
+                        }
+                        continue;
+                    }
+                    Op::Sync => continue,
+                };
                 // Without a sync a write may be lost, cut short, or complete.
                 let kept = match random(3) {
                     _ if i < synced || attempt == 0 => data.len(),

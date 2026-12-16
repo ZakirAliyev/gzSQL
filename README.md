@@ -12,8 +12,8 @@
 A small SQL database written from scratch in Rust, with no dependencies.
 
 It has its own SQL parser, B+Tree storage, crash-safe transactions, a query
-planner, users with passwords and rights, and a server that its own client and
-those of PostgreSQL can connect to. It is made for learning how databases work: do
+planner, users with passwords and rights, backups while it is in use, and a server
+that its own client and those of PostgreSQL can connect to. It is made for learning how databases work: do
 not trust it with data you cannot lose.
 
 ## Run
@@ -29,6 +29,9 @@ cargo bench --bench speed  # how long everyday work takes; `-- sort` runs a part
 cargo run --release -- serve my.db        # a server on port 5433
 cargo run --release -- connect            # its client, in another terminal
 psql -h 127.0.0.1 -p 5433                 # works too
+
+cargo run --release -- check my.db        # looks for damage
+cargo run --release -- restore copy.gzsql new.db
 ```
 
 ## What works
@@ -51,6 +54,7 @@ psql -h 127.0.0.1 -p 5433                 # works too
 - `BEGIN`, `COMMIT`, `ROLLBACK`
 - `CREATE USER`, `ALTER USER`, `DROP USER`, `GRANT`, `REVOKE`, see users below
 - `SHOW TABLES`, `SHOW USERS`
+- `BACKUP TO 'file'` and `VACUUM`, see backups below
 - Queries:
 
   ```sql
@@ -172,6 +176,32 @@ DROP USER aysel;
   them (not on Windows). This is also the way back in after a forgotten password.
 - Passwords are not stored, only what is needed to check them (SCRAM-SHA-256).
 
+### Backups and the size of the file
+
+```sql
+BACKUP TO 'copy.gzsql';   -- a copy of the last saved state in a new file
+VACUUM;                   -- makes the file of the database as small as possible
+```
+
+- Both need a `SUPERUSER` and cannot run inside a transaction.
+- **`BACKUP`** works while others read and write, and nobody waits for it. It reads
+  all data and checks it on the way. The file appears under its name only when it is
+  complete; an existing file is never overwritten. On a server, the file is made on
+  the server's computer, by the account that runs it.
+- A backup is a database like any other, with users and passwords, and is not
+  encrypted. Keep it on another disk.
+- **To restore**, stop the server and run `gzsql restore copy.gzsql new.db`. It
+  checks the whole backup first, and needs a name that is not taken. Then start the
+  server with `new.db`.
+- `gzsql check my.db` reads everything and compares the indexes with their tables.
+  It changes nothing, but cannot run while the database is open for writing.
+- **`VACUUM`** writes all rows anew without gaps, first behind the others and then
+  to the front, and cuts off the rest. Meanwhile the file may grow by as much as the
+  data needs. Queries go on, changes wait. If an old query runs for more than 10
+  seconds it gives up with an error, and the file may stay larger until it is run
+  again. A crash at any moment
+  loses nothing.
+
 ### Types
 
 | Type | Holds |
@@ -252,6 +282,9 @@ checks types) to `query`, which uses `plan` (chooses how to read the tables),
 - Every page has a checksum, checked when the page is read from the file.
 
 `tests/crash.rs` cuts the power at every write of a workload to check this.
+`tests/random.rs` makes up tables, changes and queries, and compares a database that
+has indexes and little memory with one that has neither. `GZSQL_SEEDS=1000 cargo test
+--release --test random` runs it for longer.
 
 ## Server
 
@@ -314,6 +347,10 @@ PostgreSQL. The second was tried with `psql` 16 and 18, `psycopg` 3 and `asyncpg
 - All groups of a query are kept in memory, and so are all rows that `DISTINCT`,
   `UNION`, `INTERSECT` or `EXCEPT` has to compare, all rows of a query with
   window functions, and those of a `WITH` query that is used several times.
+- `GROUP BY` with an expression that has a query inside is not recognized in `SELECT`.
+  Give it a name in a query in `FROM` and group by that.
+- Windows is new here: asking for the password and Ctrl-C in `gzsql connect` were not
+  tried there by hand yet.
 - Not supported: `WITH RECURSIVE`, `INTERSECT ALL`, `EXCEPT ALL`, keys with
   `ON UPDATE CASCADE`, windows with `RANGE` or a name. Foreign keys cannot be
   added to or removed from an existing column.
@@ -323,7 +360,8 @@ PostgreSQL. The second was tried with `psql` 16 and 18, `psycopg` 3 and `asyncpg
 - `ALTER TABLE ... ADD` and `DROP` write the whole table again. Rules of an
   existing column cannot be changed, except with `CREATE UNIQUE INDEX` and
   `DROP INDEX`.
-- The file never gets smaller. Space of deleted rows is used again by new ones.
+- The file gets smaller only with `VACUUM`. Without it, the space of deleted rows is
+  used again by new ones.
 - One program at a time can open a file. Use the server to share a database.
 - Files made by version 0.1 cannot be opened. After a version has changed
   a file, older versions cannot open it.

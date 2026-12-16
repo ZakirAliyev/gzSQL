@@ -295,7 +295,7 @@ impl Connection {
             result,
             columns,
             in_transaction,
-        } = self.link.execute(statement)?;
+        } = self.link.execute(self.in_transaction, statement)?;
         self.in_transaction = in_transaction;
         Ok((result?, columns))
     }

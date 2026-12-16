@@ -10,7 +10,7 @@ use common::{database, error, query, random};
 /// Must fail because of a foreign key, and change nothing.
 fn refused(db: &mut Database, sql: &str) {
     match db.execute(sql) {
-        Err(Error::ForeignKey(_)) => db.check().unwrap(),
+        Err(Error::ForeignKey(_)) => drop(db.check().unwrap()),
         other => panic!("{sql}: {other:?}"),
     }
 }
